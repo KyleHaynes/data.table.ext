@@ -53,6 +53,11 @@ duckdt_mutate <- function(x, ie, je, has_i, has_by, cols, env) {
       next
     }
     val <- translate_value(e, cols, env, conn, dialect, bit = TRUE)
+    # An aggregate can't appear in an UPDATE's SET, so `d[, n := .N]` ran the
+    # ALTER TABLE and then failed on the UPDATE. The row count is the same
+    # for every row, so it goes in as a scalar subquery -- over the rows `i`
+    # keeps, which is the group data.table would count.
+    val <- duckdt_scalar_aggregates(val, x, where_sql)
     kind <- if (!exists) "add" else if (is.null(where_sql) && dialect != "mssql") "replace" else "update"
     steps[[length(steps) + 1L]] <- list(
       kind = kind, col = col_name, val = val,
@@ -94,6 +99,21 @@ duckdt_mutate <- function(x, ie, je, has_i, has_by, cols, env) {
     }
   })
   invisible(x)
+}
+
+# `.N` translates to count(*), which is an aggregate and so illegal in an
+# UPDATE's SET clause. Wrapping it in a scalar subquery over the same table
+# (and the same WHERE) gives every row the count data.table would give it.
+# Only the whole-table count is rewritten: an aggregate of a column
+# (`x := sum(y)`) is genuinely ambiguous without a `by`, which `:=` doesn't
+# support yet, so it still reaches the database and is refused there.
+duckdt_scalar_aggregates <- function(val, x, where_sql) {
+  if (!grepl("count(*)", val, fixed = TRUE)) return(val)
+  sub <- paste0(
+    "(SELECT count(*) FROM ", duckdt_qtbl(x),
+    if (!is.null(where_sql)) paste0(" WHERE ", where_sql), ")"
+  )
+  gsub("count(*)", sub, val, fixed = TRUE)
 }
 
 # The column => expression list from the `j` of a `:=` call. `col := expr`,

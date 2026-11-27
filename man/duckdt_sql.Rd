@@ -5,14 +5,14 @@
 \alias{dbdt_sql}
 \title{Show the SQL a query would run}
 \usage{
-duckdt_sql(x, i, j, by)
+duckdt_sql(x, i, j, by, keyby)
 
-dbdt_sql(x, i, j, by)
+dbdt_sql(x, i, j, by, keyby)
 }
 \arguments{
 \item{x}{A \code{"duckdt"} object.}
 
-\item{i, j, by}{As in \verb{[.duckdt}.}
+\item{i, j, by, keyby}{As in \verb{[.duckdt}.}
 }
 \value{
 The SQL, as a \code{\link[DBI:SQL]{DBI::SQL()}} string.

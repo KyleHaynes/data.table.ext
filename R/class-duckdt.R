@@ -119,9 +119,51 @@ duckdt_is_table <- function(conn, table, schema = NULL) {
   res <- duckdt_get_query(conn, paste0(
     "SELECT table_type FROM information_schema.tables WHERE table_name = ",
     DBI::dbQuoteString(conn, table),
-    if (!is.null(schema)) paste0(" AND table_schema = ", DBI::dbQuoteString(conn, schema))
+    duckdt_resolve_filter(conn, schema),
+    duckdt_resolve_order(conn, schema)
   ))
   nrow(res) > 0 && res$table_type[1] %in% c("BASE TABLE", "LOCAL TEMPORARY")
+}
+
+# The information_schema predicate that picks out the object a name actually
+# resolves to on DuckDB.
+#
+# Matching on table_name alone let any same-named table answer for it -- one
+# in another schema, in an attached database, or in this session's temporary
+# catalogue. A view whose name was also a table's elsewhere was reported as a
+# materialized table, so `:=` and dbdt_merge() were allowed through their
+# guards and then failed in the database; and dbdt() accepted a bare name
+# that lived off the search path, where no query could reach it.
+#
+# On SQL Server these callers are only a fallback -- duckdt_lookup() and
+# duckdt_describe() resolve names by OBJECT_ID(), which is exact -- and
+# SCHEMA_NAME() is the caller's default schema rather than the search order
+# an unqualified name really follows, so the name is left to match as before.
+duckdt_resolve_filter <- function(conn, schema) {
+  if (duckdt_dialect(conn) == "mssql") {
+    return(if (is.null(schema)) {
+      ""
+    } else {
+      paste0(" AND table_schema = ", DBI::dbQuoteString(conn, schema))
+    })
+  }
+  if (!is.null(schema)) {
+    return(paste0(
+      " AND table_schema = ", DBI::dbQuoteString(conn, schema),
+      " AND table_catalog = current_database()"
+    ))
+  }
+  paste0(
+    " AND ((table_catalog = 'temp' AND table_schema = 'main')",
+    " OR (table_catalog = current_database() AND table_schema = current_schema()))"
+  )
+}
+
+# DuckDB resolves a bare name in its temporary catalogue first, so when both
+# have it, the temporary one is the object a query will see.
+duckdt_resolve_order <- function(conn, schema) {
+  if (duckdt_dialect(conn) == "mssql" || !is.null(schema)) return("")
+  " ORDER BY CASE WHEN table_catalog = 'temp' THEN 0 ELSE 1 END"
 }
 
 duckdt_columns <- function(x) {
@@ -148,6 +190,33 @@ duckdt_meta <- function(x) {
   types <- duckdt_describe(x$conn, x$tbl, x$schema)
   if (is.environment(cache) && nrow(types)) cache$types <- types
   types
+}
+
+# The column names as the translators want them: the names themselves, with
+# the floating-point ones carried along as an attribute. DuckDB keeps NaN and
+# NULL apart while R's is.na() covers both, so is.na() and the comparison
+# operators need to know which columns can hold a NaN -- see float_cols() in
+# translate.R. Kept separate from duckdt_columns(), whose result is what
+# names() hands the user and so must stay a bare character vector.
+duckdt_query_columns <- function(x) {
+  cache <- x$meta
+  if (is.environment(cache) && !is.null(cache$query_cols)) return(cache$query_cols)
+  cols <- duckdt_columns(x)
+  types <- duckdt_meta(x)
+  floats <- if (nrow(types)) types$column[duckdt_is_float_type(types$type)] else character(0)
+  out <- structure(cols, float_cols = intersect(cols, floats))
+  # Derived from the types with a regex per column, so it is worth keeping:
+  # every `[` needs it, and duckdt_meta_reset() clears it with the types.
+  if (is.environment(cache) && nrow(types)) cache$query_cols <- out
+  out
+}
+
+# The floating-point types, which are the only ones that can hold a NaN.
+# SQL Server's float and real cannot represent one at all, so this only ever
+# matters on DuckDB.
+duckdt_is_float_type <- function(type) {
+  base <- tolower(trimws(sub("\\(.*$", "", sub("\\[.*$", "", type))))
+  base %in% c("double", "double precision", "float", "float4", "float8", "real")
 }
 
 duckdt_meta_reset <- function(x) {

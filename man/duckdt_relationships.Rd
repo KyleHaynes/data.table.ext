@@ -15,8 +15,11 @@ used).}
 }
 \value{
 A \code{data.table} with one row per foreign-key column: \code{fk_schema},
-\code{fk_table}, \code{fk_column} (the referencing side) and \code{pk_schema},
-\code{pk_table}, \code{pk_column} (the referenced side).
+\code{fk_table}, \code{fk_column} (the referencing side), \code{pk_schema}, \code{pk_table},
+\code{pk_column} (the referenced side), \code{fk_catalog}/\code{pk_catalog} (as in
+\code{\link[=dbdt_tables]{dbdt_tables()}}), and \code{constraint} -- an identifier for the constraint
+the row belongs to, so the columns of a compound key can be told from
+those of another key on the same pair of tables.
 }
 \description{
 Queries \code{information_schema} on DuckDB and \code{sys.foreign_key_columns}

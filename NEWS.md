@@ -1,5 +1,155 @@
 # data.table.ext (development version)
 
+## DuckDB correctness
+
+Every robustness pass so far had gone into the SQL Server side. These are what
+an audit of the DuckDB path turned up. Each one returned a plausible wrong
+answer, or reached the wrong table, rather than failing -- so if you have
+results you depend on from an earlier version, they are worth re-running.
+
+* A non-integer number in a query is now sent with enough precision to mean
+  what R means. `as.character()` on a double gives 15 significant digits,
+  which is not enough to come back as the same double -- `as.character(0.1 +
+  0.2)` is `"0.3"` -- so `d[x == 0.1 + 0.2]` asked the database for a
+  different number and quietly matched nothing. Non-integer literals are now
+  written round-trippably and cast to `DOUBLE`/`FLOAT`, because a decimal
+  literal is `DECIMAL` in both engines and comparing one with a double
+  converts the double. `Inf` and `-Inf` are now numbers rather than a bare
+  `Inf` that the database read as a column name.
+* `keyby =` works. It was not an argument of `[`, and since it isn't a prefix
+  of `by` it landed in `...` and was dropped: `d[, .N, keyby = g]` returned a
+  single ungrouped count. Any other argument `[` doesn't translate --
+  data.table's `with`, `nomatch`, `.SDcols`, `env` -- is now an error rather
+  than silently ignored.
+* A row position in `i` is refused. `d[2]` became `WHERE 2`, which DuckDB
+  reads as a true condition, so it returned **every** row; `d[1:5]` produced
+  a parser error. Row positions are still unsupported (a database table has
+  no row order), but they now say so.
+* `by` and `j` accept column names held in a variable, as data.table does.
+  `by = gv` grouped by an identifier called `gv`; `by = c(gv)` was worse --
+  the symbol fell through to the literal path and the query grouped by the
+  *string* `'g'`, a constant, returning one row for the whole table.
+  `d[, c("a", "b")]` and `d[, cols_var]` now select those columns too.
+* `round()`, `%%` and `is.na()` follow R rather than the engine. `round(0.5)`
+  was 1 and `round(2.5)` was 3 (R rounds a tie to even, both engines round it
+  away from zero); `-5 %% 3` was -2 where R gives 1 (R takes the sign of the
+  divisor, the engines take the dividend's), which misclassified every
+  negative row in the common `x %% 2 == 0` idiom. On DuckDB, `NaN` is a value
+  distinct from `NULL` while R's `is.na()` covers both, so `is.na(x)`
+  under-counted it and `x != 1`, `x > 1` and `x >= 1` kept a `NaN` row that
+  data.table drops. The emitted SQL is longer for these three; the
+  comparisons that already agreed are unchanged.
+* `as.POSIXct()`, `Sys.Date()` and any other call that reads no column are
+  evaluated in R and sent as a value. `as.POSIXct("2020-01-01", tz = "UTC")`
+  became `AS.POSIXCT(...)`, which DuckDB read as a schema-qualified function
+  and could not find -- so filtering a `TIMESTAMP` column by an inline
+  date-time simply did not work. `max(a, b)` and `min(a, b)` over two columns
+  now translate to `greatest`/`least` instead of a two-argument aggregate
+  neither engine has. A function name that could not be a SQL function name
+  now raises `can't translate`, which also closes the one place a name
+  reached the SQL unescaped.
+* A computed `j` entry named after a grouping column is kept.
+  `d[, .(g = max(g)), by = g]` dropped the `max()`, because the
+  de-duplication that removes a bare repeat of a `by` column matched on the
+  alias alone.
+* A variable holding more than one value, used where a single value belongs,
+  is now an error naming it. `x + v` with `v <- c(1, 2)` became
+  `SELECT x + 1, 2 AS z` -- an extra selected column. A mistyped column name
+  that happens to match a function (`max(c)`) now says so, instead of
+  `cannot coerce type 'builtin'`.
+* `order()` refuses a non-column variable. `k <- 2; d[order(k)]` emitted
+  `ORDER BY 2`, which is a select-list position, so it sorted by the second
+  column; `order(gv)` with `gv <- "g"` now sorts by that column.
+
+## DuckDB: the right table, and not the wrong one
+
+* `dbdt_drop()` drops the handle's own table. It sent an unqualified name, so
+  dropping a handle on `sales.orders` took `main.orders` -- an unrelated
+  table -- and left `sales.orders` standing. With no namesake present it was a
+  silent no-op, so the drop looked as though it had worked.
+* `dbdt_temp(name = )` will not take a name that already belongs to
+  something, the guard SQL Server already had. A DuckDB temporary table
+  shadows a base table of the same name for the rest of the session, so
+  `dbdt_temp(d, name = "orders")` made every later read of `orders` return
+  the subset -- through handles that already existed. Relatedly, dropping a
+  `dbdt_temp()` handle twice used to resolve past the gone temporary table and
+  drop the base table underneath it.
+* `dbdt()` resolves a name the way a query does. `information_schema` was
+  matched on the table name alone, so a namesake in another schema, in an
+  attached database, or in this session's temporary catalogue could answer for
+  it: a view was reported as a materialized table (so `:=` and `dbdt_merge()`
+  were let through their guards and then failed in the database), and a bare
+  name that lived off the search path was accepted though no query could
+  reach it.
+* `as.dbdt(name = )` will not register over an existing object.
+  `duckdb_register()` puts its view in the temporary catalogue, which DuckDB
+  resolves first, so this shadowed a real table of that name -- with no error,
+  even with `overwrite = FALSE`, and with the table no longer reachable by its
+  own name.
+* `dbdt_erd()` no longer fails, and `dbdt_data_model()` no longer merges two
+  tables, when a name appears in more than one catalogue. DuckDB's
+  `information_schema` spans every attached database and this session's
+  `temp`, all of which call their schema `main`, so a temporary table named
+  after a real one arrived as two rows with the same identity: their columns
+  were merged into one entity and `dbdt_erd()` died on the duplicate. A model
+  now leaves temporary tables out and carries the catalogue, which
+  `dbdt_tables()`, `dbdt_schema()` and `dbdt_relationships()` report in a new
+  `catalog` column; a table's identity escalates from `name` to `schema.name`
+  to `catalog.schema.name` only as far as it must.
+* A compound primary key keeps the order the key declares. Its columns were
+  numbered by their position in the table, so `PRIMARY KEY (b, a)` read back
+  -- and drew -- as `a+b`, and an inferred compound reference then paired its
+  columns against that wrong order. `dbdt_schema()` reports the position in a
+  new `key_pos` column.
+* Two compound foreign keys between the same pair of tables stay two. Without
+  a constraint identity, the columns of a key had to be guessed from how they
+  sat next to each other, so interleaved keys were regrouped into one wrong
+  key and `dbdt_dm_query()` joined a child's two different columns to the same
+  parent column. Both now come from DuckDB's `duckdb_constraints()`, in one
+  query, replacing a two-query primary-key path and a three-way join for
+  foreign keys.
+* `tail()` on DuckDB takes the last rows in a single pass, numbering the rows
+  as it counts them. It used to count and then read past an offset: two
+  passes, and -- because the two could see different numbers of rows -- the
+  offset could run off the end, so `tail()` of a view holding a random sample
+  returned nothing at all about half the time. Past about 2.1 billion rows it
+  failed outright, because the offset went through `as.integer()` and became
+  `NA`; every `LIMIT`, `TOP` and `OFFSET` now shares one renderer that writes
+  a large number out. `dbdt_dm_query(limit = )` had the same defect,
+  reachable from `dbdt_explorer()` whenever its number box was cleared.
+* `d[, n := .N]` works. `count(*)` is an aggregate and illegal in an
+  `UPDATE`'s `SET`, so this ran the `ALTER TABLE` and then failed on the
+  update; the count now goes in as a scalar subquery over the rows `i` keeps.
+* `dbdt_join(by.x = , by.y = )` keeps the result's column names unique. A
+  `y`-side column named after the `x`-side key escaped `suffixes`, so the
+  result had two columns of that name and `result$a` silently returned only
+  the first. `by = character(0)` and a repeated `by` column now error instead
+  of producing invalid SQL.
+* `dbdt_csv()` and `dbdt_parquet()` make a **`TEMP`** view, so opening a file
+  against a persistent `.duckdb` database no longer leaves a view behind in it
+  pointing at a path that may be gone by the next session -- and they now work
+  on a `read_only = TRUE` connection, which `dbdt_connect()` recommends. Their
+  `...` is passed to the reader instead of being discarded, so
+  `all_varchar = TRUE`, `types = c(id = "VARCHAR")`, `sample_size = -1`,
+  `delim`, `header` and `filename` all do something; with more than one file,
+  `union_by_name` now defaults to `TRUE`, where binding by position returned
+  two files' columns transposed with no error. The default view name no longer
+  collapses every glob to the same thing (`basename("data/*.csv")` is
+  `"*.csv"`, which became `"X."`), so two globbed handles no longer silently
+  read each other's files, and a name collision errors unless
+  `overwrite = TRUE`.
+* `dbdt_profile()` counts `NaN` as missing, leaves it out of the distinct
+  count, and keeps the column's real maximum. `NaN` sorts above every finite
+  number, so it became the reported `MAX` and then formatted to `NA` --
+  losing the maximum entirely -- while `n_na` disagreed with `na_dt()` and
+  `n_distinct` disagreed with its own documented `uniqueN(x, na.rm = TRUE)`.
+* `dbdt_connect()` can no longer lose the connection it just opened. cli
+  evaluates `{...}` in a message as R code, and the connection summary pasted
+  table names and the file path into the template, so a table called `t{x}`
+  threw `object 'x' not found` -- out of `dbdt_connect()`, after the
+  connection was open and before it was returned, leaving it unreachable and,
+  for a file database, still holding the lock.
+
 ## SQL Server and large databases
 
 * A handle looks its table up once and keeps its column list, so a query

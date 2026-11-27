@@ -18,7 +18,9 @@ used).}
 }
 \value{
 A \code{data.table} with one row per column: \code{schema}, \code{table},
-\code{column}, \code{type}, \code{ordinal_position}, \code{primary_key} (logical).
+\code{column}, \code{type}, \code{ordinal_position}, \code{primary_key} (logical), \code{key_pos}
+(its position in the primary key, in the order the key declares them, or
+\code{NA}) and \code{catalog} (as in \code{\link[=dbdt_tables]{dbdt_tables()}}).
 }
 \description{
 Queries the portable \code{information_schema.columns}/\code{table_constraints}

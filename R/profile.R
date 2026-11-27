@@ -54,17 +54,28 @@ duckdt_profile <- function(x, cols = NULL, distinct = TRUE) {
   count <- if (mssql) "COUNT_BIG" else "count"
   alias <- function(stat) as.character(DBI::dbQuoteIdentifier(conn, paste0(stat, "_", seq_along(q))))
 
+  # DuckDB keeps NaN and NULL apart; R's is.na() covers both, and so do
+  # na_dt()/schema_dt(). Without this a NaN counted as a value here (so n_na
+  # disagreed with them), counted again in n_distinct against the documented
+  # uniqueN(x, na.rm = TRUE), and -- because NaN sorts above every finite
+  # number -- became the reported MAX, which duckdt_profile_text() then
+  # turned into NA, losing the column's real maximum.
+  float <- !mssql & duckdt_is_float_type(types$type)
+  missing_sql <- ifelse(float, paste0(q, " IS NULL OR isnan(", q, ")"), paste0(q, " IS NULL"))
+  # The value to aggregate, with NaN taken out of the floating-point ones.
+  a <- ifelse(float, paste0("CASE WHEN isnan(", v, ") THEN NULL ELSE ", v, " END"), v)
+
   exprs <- c(
     paste0(count, "(*) AS ", DBI::dbQuoteIdentifier(conn, "n_rows")),
     paste0(
-      "SUM(", if (mssql) "CAST(", "CASE WHEN ", q, " IS NULL THEN 1 ELSE 0 END",
+      "SUM(", if (mssql) "CAST(", "CASE WHEN ", missing_sql, " THEN 1 ELSE 0 END",
       if (mssql) " AS BIGINT)", ") AS ", alias("na")
     ),
     if (distinct && any(comparable)) {
-      paste0(count, "(DISTINCT ", v[comparable], ") AS ", alias("nd")[comparable])
+      paste0(count, "(DISTINCT ", a[comparable], ") AS ", alias("nd")[comparable])
     },
-    if (any(comparable)) paste0("MIN(", v[comparable], ") AS ", alias("min")[comparable]),
-    if (any(comparable)) paste0("MAX(", v[comparable], ") AS ", alias("max")[comparable])
+    if (any(comparable)) paste0("MIN(", a[comparable], ") AS ", alias("min")[comparable]),
+    if (any(comparable)) paste0("MAX(", a[comparable], ") AS ", alias("max")[comparable])
   )
   res <- duckdt_get_query(conn, paste0(
     "SELECT ", paste(exprs, collapse = ", "), " FROM ", duckdt_qtbl(x)

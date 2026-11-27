@@ -20,12 +20,16 @@ In the meantime [`dbdt_temp()`](duckdt-join-write.qmd#temp) covers the case that
 
 ### Database tables have no row order {#order}
 
-DuckDB tables are unordered without an explicit `ORDER BY`. `d[order(x)]` sorts in the database, but row positions such as `d[1:5]` are not supported, `tail()` reflects DuckDB's current scan order, and any other query has no guaranteed row order. [Details](duckdt-query.qmd#ordering).
+DuckDB tables are unordered without an explicit `ORDER BY`. `d[order(x)]` sorts in the database, but row positions such as `d[1:5]` or `d[2]` are not supported -- they raise an error rather than guessing -- `tail()` reflects DuckDB's current scan order, and any other query has no guaranteed row order. [Details](duckdt-query.qmd#ordering).
+
+`tail()` returns the rows it finds at the end of a single scan. On a base table that is insertion order and is stable; over a view whose plan repartitions, or whose contents change between calls, which rows come back is not defined -- though the *number* of rows always is.
 
 ## Not supported yet
 
 - Lazy, chained query building (above).
 - Row-position indexing in `i`, and `order()` together with `by`.
+- `with`, `nomatch`, `.SDcols` and `env` in `[`. Passing one is an error rather than being ignored.
+- Attached DuckDB databases are carried through `dbdt_tables()`, `dbdt_schema()` and the data model (see their `catalog` column), but a `dbdt()` handle addresses one database at a time: pass a `schema`, not a catalogue.
 - Grouped `:=`, that is `by =` together with a write.
 - `dbdt_sample(x, n, replace = TRUE)`. DuckDB's sampling clause has no replacement option.
 - R functions that are neither [translated](duckdt-query.qmd#functions) nor a DuckDB function of the same name, such as `format()` or your own functions.
@@ -58,7 +62,23 @@ merge(data.table(k = c(1L, NA), a = c("x", "y")), b, by = "k")
 
 Consequently a `dbdt_merge()` upsert whose key is missing inserts instead of updating. Drop or fill missing keys first.
 
+- **`NaN` counts as missing, as in R.** DuckDB keeps `NaN` and `NULL` apart and compares `NaN` as a value that sorts above every number. R treats it as `NA`, so `duckdt` spells that out: `is.na(x)` is true for either, and `x != 1`, `x > 1` and `x >= 1` drop a `NaN` row the way `data.table` does. The comparisons that already agreed (`==`, `<`, `<=`) emit the SQL they always did.
+
 - **Aggregates always skip missing values.** SQL aggregates skip `NULL`, so `mean(x)` in a query is R's `mean(x, na.rm = TRUE)`; an `na.rm` argument is accepted and dropped. `uniqueN()` likewise doesn't count `NA` as a value. [Details](duckdt-query.qmd#na).
+
+## R semantics that cost longer SQL {#r-semantics}
+
+Three operations disagree between R and both database engines, and `duckdt`
+follows R -- a query is meant to spell the `data.table` you would have
+written. Each costs a longer expression than the engine's own operator:
+
+- `round()` rounds a tie to the even number, as R does; both engines round it away from zero (`round(0.5)` is 0 in R and 1 in SQL). The translation spells the half-to-even rule out.
+- `%%` takes the sign of the divisor, as R does; both engines' `%` takes the sign of the dividend (`-5 %% 3` is 1 in R and -2 in SQL). The translation takes the remainder twice.
+- `is.na()` and `!=`/`>`/`>=` account for `NaN` on a floating-point column (above).
+
+`dbdt_sql()` shows what each produces. If the length matters for a query you
+are tuning, computing the value in the database with plain SQL and wrapping it
+in a view is the escape hatch.
 
 ## Display {#display-limits}
 

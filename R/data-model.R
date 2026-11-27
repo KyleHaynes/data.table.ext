@@ -82,7 +82,8 @@ duckdt_data_model.default <- function(x, tables = NULL, infer_references = FALSE
   if (nrow(tbl) == 0) {
     stop("duckdt: no tables/views found on this connection.", call. = FALSE)
   }
-  tbl$table <- duckdt_dm_table_ids(tbl$schema, tbl$name)
+  if (is.null(tbl$catalog)) tbl$catalog <- NA_character_
+  tbl$table <- duckdt_dm_table_ids(tbl$schema, tbl$name, catalog = tbl$catalog)
 
   if (!is.null(tables)) {
     keep <- tbl$table %in% tables | tbl$name %in% tables |
@@ -114,7 +115,9 @@ duckdt_data_model.default <- function(x, tables = NULL, infer_references = FALSE
   }
 
   cols <- as.data.frame(duckdt_schema(conn), stringsAsFactors = FALSE)
-  cols$table_id <- duckdt_dm_table_ids(cols$schema, cols$table, ids = tbl)
+  if (is.null(cols$catalog)) cols$catalog <- NA_character_
+  cols$table_id <- duckdt_dm_table_ids(cols$schema, cols$table, ids = tbl,
+    catalog = cols$catalog)
   cols <- cols[!is.na(cols$table_id) & cols$table_id %in% tbl$table, , drop = FALSE]
   cols <- cols[order(match(cols$table_id, tbl$table), cols$ordinal_position), , drop = FALSE]
 
@@ -125,19 +128,30 @@ duckdt_data_model.default <- function(x, tables = NULL, infer_references = FALSE
     key = 0L,
     ref = NA_character_,
     ref_col = NA_character_,
+    ref_group = NA_character_,
     stringsAsFactors = FALSE
   )
-  # Number each table's primary key columns 1, 2, ... in column order. Done
-  # with vector operations throughout: a database with thousands of tables
-  # has tens of thousands of columns, and a per-table scan of all of them is
-  # quadratic.
+  # Each primary key column's position in its key, as the key declares it --
+  # see duckdt_primary_keys(). Numbering them by their position in the table
+  # instead reported `PRIMARY KEY (b, a)` as `a+b`, and an inferred compound
+  # reference then paired its columns against that wrong order.
   pk <- which(cols$primary_key)
-  if (length(pk)) columns$key[pk] <- stats::ave(pk, columns$table[pk], FUN = seq_along)
+  if (length(pk)) {
+    pos <- cols$key_pos[pk]
+    # A catalogue that doesn't report the position: fall back to table order,
+    # which is what this did before.
+    if (is.null(pos) || anyNA(pos)) pos <- stats::ave(pk, columns$table[pk], FUN = seq_along)
+    columns$key[pk] <- as.integer(pos)
+  }
 
   fks <- as.data.frame(duckdt_relationships(conn), stringsAsFactors = FALSE)
   if (nrow(fks) > 0) {
-    fk_id <- duckdt_dm_table_ids(fks$fk_schema, fks$fk_table, ids = tbl)
-    pk_id <- duckdt_dm_table_ids(fks$pk_schema, fks$pk_table, ids = tbl)
+    if (is.null(fks$fk_catalog)) fks$fk_catalog <- NA_character_
+    if (is.null(fks$pk_catalog)) fks$pk_catalog <- NA_character_
+    fk_id <- duckdt_dm_table_ids(fks$fk_schema, fks$fk_table, ids = tbl,
+      catalog = fks$fk_catalog)
+    pk_id <- duckdt_dm_table_ids(fks$pk_schema, fks$pk_table, ids = tbl,
+      catalog = fks$pk_catalog)
     known <- !is.na(fk_id) & !is.na(pk_id) & fk_id %in% tbl$table & pk_id %in% tbl$table
     row <- match(
       duckdt_row_key(fk_id[known], fks$fk_column[known]),
@@ -146,12 +160,19 @@ duckdt_data_model.default <- function(x, tables = NULL, infer_references = FALSE
     hit <- !is.na(row)
     columns$ref[row[hit]] <- pk_id[known][hit]
     columns$ref_col[row[hit]] <- fks$pk_column[known][hit]
+    # Which constraint each column came from, so the columns of one compound
+    # key are grouped by what the database says rather than by how they
+    # happen to sit next to each other.
+    if (!is.null(fks$constraint)) {
+      columns$ref_group[row[hit]] <- as.character(fks$constraint)[known][hit]
+    }
   }
 
   dm <- duckdt_dm_new(
     tables = data.frame(
       table = tbl$table, schema = tbl$schema, name = tbl$name, type = tbl$type,
       n_rows = tbl$n_rows, segment = NA_character_, display = NA_character_,
+      catalog = tbl$catalog,
       stringsAsFactors = FALSE
     ),
     columns = columns
@@ -272,20 +293,43 @@ duckdt_mssql_row_counts <- function(conn, tbl) {
   )]
 }
 
-# A table's identity in the model: its bare name, or "schema.name" when that
-# bare name is ambiguous across schemas. `ids` re-uses the mapping already
-# computed for a model's `tables`, so columns/foreign keys agree with it.
-duckdt_dm_table_ids <- function(schema, name, ids = NULL) {
+# A table's identity in the model: its bare name, escalating to
+# "schema.name" and then "catalog.schema.name" only as far as it takes to be
+# unambiguous. `ids` re-uses the mapping already computed for a model's
+# `tables`, so columns and foreign keys agree with it.
+#
+# The catalogue has to be part of this. Without it, two tables that shared a
+# schema and a name -- one in each of two attached DuckDB databases -- got the
+# same identity, so their columns were merged into a single entity and
+# dbdt_erd() failed with "factor level [2] is duplicated".
+duckdt_dm_table_ids <- function(schema, name, ids = NULL, catalog = NULL) {
+  if (is.null(catalog)) catalog <- rep(NA_character_, length(name))
   if (!is.null(ids)) {
-    lookup <- stats::setNames(ids$table, paste0(ids$schema, "\r", ids$name))
-    return(unname(lookup[paste0(schema, "\r", name)]))
+    id_catalog <- if (is.null(ids$catalog)) rep(NA_character_, length(ids$name)) else ids$catalog
+    lookup <- stats::setNames(
+      ids$table, duckdt_row_key(id_catalog, ids$schema, ids$name)
+    )
+    return(unname(lookup[duckdt_row_key(catalog, schema, name)]))
   }
-  dup <- duplicated(name) | duplicated(name, fromLast = TRUE)
-  ifelse(dup & !is.na(schema), paste0(schema, ".", name), name)
+  out <- name
+  dup <- duplicated(out) | duplicated(out, fromLast = TRUE)
+  qualified <- ifelse(!is.na(schema), paste0(schema, ".", name), name)
+  out[dup] <- qualified[dup]
+  dup <- duplicated(out) | duplicated(out, fromLast = TRUE)
+  out[dup] <- ifelse(
+    !is.na(catalog[dup]), paste0(catalog[dup], ".", qualified[dup]), qualified[dup]
+  )
+  # Nothing downstream can cope with two tables under one identity, so make
+  # certain of it even when the catalogue reports the same object twice.
+  make.unique(out, sep = "#")
 }
 
 duckdt_dm_new <- function(tables, columns) {
   columns$key[is.na(columns$key)] <- 0L
+  # Optional columns, so a model built from data frames or edited by hand has
+  # the same shape as one read from a database.
+  if (is.null(tables$catalog)) tables$catalog <- NA_character_
+  if (is.null(columns$ref_group)) columns$ref_group <- NA_character_
   structure(
     list(
       tables = data.table::setDT(as.data.frame(tables))[],
@@ -307,8 +351,10 @@ duckdt_dm_build_references <- function(columns) {
   has_ref <- !is.na(columns$ref) & nzchar(columns$ref)
   if (!any(has_ref)) return(data.table::setDT(empty)[])
 
-  refs <- columns[has_ref, c("table", "column", "ref", "ref_col"), drop = FALSE]
+  keep <- intersect(c("table", "column", "ref", "ref_col", "ref_group"), names(columns))
+  refs <- columns[has_ref, keep, drop = FALSE]
   rownames(refs) <- NULL
+  if (is.null(refs$ref_group)) refs$ref_group <- NA_character_
 
   # Primary key columns of every table, in key order -- used both to group
   # compound references and to fill in an omitted `ref_col`.
@@ -316,24 +362,39 @@ duckdt_dm_build_references <- function(columns) {
   keyed <- keyed[order(keyed$key), , drop = FALSE]
   key_cols <- split(keyed$column, keyed$table)
 
-  # Consecutive columns of one table pointing at the same table are chunked
-  # into one reference, as wide as that table's primary key (datamodelr's
-  # rule: two single-column FKs to the same table stay two references).
   refs$ref_id <- NA_integer_
   refs$ref_col_num <- NA_integer_
-  id <- 0L
-  i <- 1L
-  while (i <= nrow(refs)) {
-    width <- max(1L, length(key_cols[[refs$ref[i]]]))
-    j <- i
-    while (j < nrow(refs) && (j - i + 1L) < width &&
-           refs$table[j + 1L] == refs$table[i] && refs$ref[j + 1L] == refs$ref[i]) {
-      j <- j + 1L
+  known <- !is.na(refs$ref_group)
+  if (any(known)) {
+    # The database said which constraint each column belongs to, so use that.
+    g <- refs$ref_group[known]
+    refs$ref_id[known] <- match(g, unique(g))
+    refs$ref_col_num[known] <- stats::ave(seq_len(sum(known)), g, FUN = seq_along)
+  }
+  # Otherwise (a reference added by hand, or a catalogue that doesn't report
+  # constraints) fall back to chunking: consecutive columns of one table
+  # pointing at the same table make one reference, as wide as that table's
+  # primary key (datamodelr's rule -- two single-column FKs to the same table
+  # stay two references).
+  if (any(!known)) {
+    id <- if (any(known)) max(refs$ref_id, na.rm = TRUE) else 0L
+    rows <- which(!known)
+    pos <- 1L
+    while (pos <= length(rows)) {
+      i <- rows[pos]
+      width <- max(1L, length(key_cols[[refs$ref[i]]]))
+      run <- i
+      while (length(run) < width) {
+        nxt <- rows[pos + length(run)]
+        if (is.na(nxt) || nxt != run[length(run)] + 1L) break
+        if (refs$table[nxt] != refs$table[i] || refs$ref[nxt] != refs$ref[i]) break
+        run <- c(run, nxt)
+      }
+      id <- id + 1L
+      refs$ref_id[run] <- id
+      refs$ref_col_num[run] <- seq_along(run)
+      pos <- pos + length(run)
     }
-    id <- id + 1L
-    refs$ref_id[i:j] <- id
-    refs$ref_col_num[i:j] <- seq_len(j - i + 1L)
-    i <- j + 1L
   }
 
   no_col <- is.na(refs$ref_col)

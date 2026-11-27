@@ -149,7 +149,9 @@ duckdt_join_stage_side <- function(conn, v, cols, dialect, label) {
 
 duckdt_join_unstage <- function(conn, ref, dialect) {
   if (is.null(ref$staged)) return(invisible(NULL))
-  try(duckdt_drop_table(conn, ref$staged, dialect), silent = TRUE)
+  # Staged through duckdt_merge_stage(), so a TEMP table on DuckDB.
+  try(duckdt_drop_table(conn, ref$staged, dialect, temporary = dialect != "mssql"),
+    silent = TRUE)
   invisible(NULL)
 }
 
@@ -165,12 +167,15 @@ duckdt_join_keys <- function(by, by.x, by.y, x_cols, y_cols) {
   } else {
     if (is.null(by)) {
       by <- intersect(x_cols, y_cols)
-      if (length(by) == 0) {
-        stop("duckdt_join: `x` and `y` share no columns to join `by`; specify `by=`.", call. = FALSE)
-      }
+    }
+    if (length(by) == 0) {
+      stop("duckdt_join: `x` and `y` share no columns to join `by`; specify `by=`.", call. = FALSE)
     }
     by.x <- by
     by.y <- by
+  }
+  if (anyDuplicated(by.x) || anyDuplicated(by.y)) {
+    stop("duckdt_join: a join column is named twice in `by`.", call. = FALSE)
   }
   missing_x <- setdiff(by.x, x_cols)
   missing_y <- setdiff(by.y, y_cols)
@@ -215,7 +220,11 @@ duckdt_join_sql <- function(conn, x_sql, y_sql, x_cols, y_cols, keys,
 
   x_rest <- setdiff(x_cols, keys$x)
   y_rest <- setdiff(y_cols, keys$y)
-  clash <- intersect(x_rest, y_rest)
+  # The key columns keep `by.x`'s names, so a non-key column named after one
+  # of those clashes with it too. With `by.x = "a"`, `by.y = "b"` and a `y`
+  # that also has an "a", the result had two columns called "a" and
+  # `result$a` silently returned only the first.
+  clash <- union(intersect(x_rest, y_rest), intersect(keys$x, c(x_rest, y_rest)))
 
   x_select <- vapply(x_rest, function(nm) {
     out <- if (nm %in% clash) paste0(nm, suffixes[1]) else nm

@@ -15,10 +15,54 @@
 
 is_column <- function(name, cols) name %in% cols
 
+# `j`/`by`/`order()` accept column *names* as well as bare columns, which is
+# how data.table reads `by = gv` and `by = c(gv)` with `gv <- "cyl"`. Without
+# this, `by = gv` grouped by an identifier called "gv" and `by = c(gv)` was
+# worse: the symbol fell through to the literal path, so the SQL grouped by
+# the string 'cyl' -- a constant -- and returned one row for the whole table.
+#
+# Returns the column names, or NULL when the expression isn't that (a bare
+# column, an aggregate, `.N`, anything computed), in which case the caller
+# translates it as usual.
+translate_as_column_names <- function(expr, cols, env) {
+  if (is.character(expr)) return(if (length(expr) && all(expr %in% cols)) expr)
+  bare_c <- is.call(expr) && identical(expr[[1]], as.name("c"))
+  if (!is.symbol(expr) && !bare_c) return(NULL)
+  # A real column wins over a same-named variable, as it does in data.table.
+  if (is.symbol(expr) && is_column(as.character(expr), cols)) return(NULL)
+  val <- tryCatch(eval(expr, envir = env), error = function(e) NULL)
+  if (is.character(val) && length(val) && all(val %in% cols)) val else NULL
+}
+
+# The floating-point columns of the table being queried, which
+# duckdt_query_columns() attaches to `cols`. DuckDB keeps NaN and NULL apart
+# while R's is.na() covers both, so the translators need to know which
+# columns can hold a NaN. An attribute rather than another argument, so every
+# translator sees it without a signature change; absent (a plain character
+# vector, as the tests pass) means "assume none", i.e. the old behaviour.
+float_cols <- function(cols) {
+  f <- attr(cols, "float_cols")
+  if (is.null(f)) character(0) else f
+}
+
+# Is `expr` a bare floating-point column? Only the bare case is recognised:
+# isnan() needs a floating-point argument, and guessing the type of a computed
+# expression would mean calling it on an INTEGER or a VARCHAR, which errors.
+is_float_col <- function(expr, cols, dialect) {
+  dialect != "mssql" && is.symbol(expr) && as.character(expr) %in% float_cols(cols)
+}
+
 translate_literal <- function(val, conn, dialect) {
   if (is.null(val) || !length(val)) return("NULL")
   if (length(val) > 1) {
-    return(paste(vapply(val, translate_literal, character(1), conn = conn, dialect = dialect), collapse = ", "))
+    # Only the membership translators take a set, and they render each element
+    # themselves. Anywhere else a vector would be pasted in as a comma list,
+    # which in `j` quietly becomes extra selected columns (`x + c(1, 2)` was
+    # `SELECT x + 1, 2`), so it is an error rather than wrong SQL.
+    stop(sprintf(paste0(
+      "duckdt: a value used here must be a single value, but this one has %d. ",
+      "Only `%%in%%`/`%%chin%%`/`%%between%%` take a set."
+    ), length(val)), call. = FALSE)
   }
   if (is.na(val)) return("NULL")
   if (is.character(val) || is.factor(val)) {
@@ -36,7 +80,42 @@ translate_literal <- function(val, conn, dialect) {
       conn, format(as.POSIXct(val), "%Y-%m-%d %H:%M:%OS3", tz = "UTC")
     )))
   }
+  if (is.numeric(val) && !inherits(val, "integer64")) return(translate_number(val, dialect))
   as.character(val)
+}
+
+# A number as SQL.
+#
+# `as.character()` on a double gives 15 significant digits, which is not
+# enough to come back as the same double: as.character(0.1 + 0.2) is "0.3", so
+# `d[x == 0.1 + 0.2]` asked for a different number than R did and found no
+# rows at all. Doubles are written with enough digits to round-trip.
+#
+# The cast matters as much as the digits. A decimal literal is DECIMAL in both
+# engines ("typeof(0.3)" is DECIMAL(1,1) on DuckDB), and comparing a DOUBLE
+# column with a DECIMAL converts the column, losing exactly the precision the
+# extra digits bought. A whole number needs neither, and leaving those alone
+# keeps the ordinary `cyl == 6` emitting the SQL it always did.
+translate_number <- function(val, dialect) {
+  if (is.integer(val)) return(format(val, scientific = FALSE, trim = TRUE))
+  if (!is.finite(val)) {
+    inf <- if (dialect == "mssql") {
+      # T-SQL has no infinity literal; the largest float is as far as a
+      # comparison can reach.
+      if (val > 0) "1.7976931348623157e+308" else "-1.7976931348623157e+308"
+    } else {
+      if (val > 0) "'Infinity'" else "'-Infinity'"
+    }
+    return(translate_as_double(inf, dialect))
+  }
+  if (val == trunc(val) && abs(val) < 2^53) {
+    return(format(val, scientific = FALSE, trim = TRUE))
+  }
+  translate_as_double(sprintf("%.17g", val), dialect)
+}
+
+translate_as_double <- function(sql, dialect) {
+  paste0("CAST(", sql, if (dialect == "mssql") " AS FLOAT)" else " AS DOUBLE)")
 }
 
 # Functions that are a rename on each engine. Anything not here and not
@@ -110,6 +189,27 @@ binop <- function(expr, sqlop, cols, env, conn, dialect) {
   lhs <- translate_value(expr[[2]], cols, env, conn, dialect)
   rhs <- translate_value(expr[[3]], cols, env, conn, dialect)
   paste(lhs, sqlop, rhs)
+}
+
+# A comparison, with DuckDB's NaN taken out of it where it would otherwise
+# change the answer. R compares NaN as NA, so data.table drops the row
+# whatever the operator. DuckDB compares it as a value sorting above
+# everything, which agrees for `=`, `<` and `<=` (all FALSE) but not for
+# `<>`, `>` and `>=` (all TRUE) -- `v != 1` kept a NaN row that data.table
+# drops. Only those three are guarded, so the common comparisons keep
+# emitting the SQL they always did.
+NAN_TRUE_OPS <- c("<>", ">", ">=")
+
+compare <- function(expr, sqlop, cols, env, conn, dialect) {
+  sql <- binop(expr, sqlop, cols, env, conn, dialect)
+  if (!sqlop %in% NAN_TRUE_OPS) return(sql)
+  guards <- vapply(list(expr[[2]], expr[[3]]), function(side) {
+    if (!is_float_col(side, cols, dialect)) return(NA_character_)
+    paste0("NOT isnan(", translate_value(side, cols, env, conn, dialect), ")")
+  }, character(1))
+  guards <- guards[!is.na(guards)]
+  if (!length(guards)) return(sql)
+  paste0("(", sql, " AND ", paste(guards, collapse = " AND "), ")")
 }
 
 logic <- function(expr, sqlop, cols, env, conn, dialect) {
@@ -264,7 +364,21 @@ drop_na_rm <- function(expr) {
 
 translate_call_default <- function(expr, fn, cols, env, conn, dialect) {
   sql_fn <- unname(FN_MAP[[dialect]][fn])
-  if (is.na(sql_fn)) sql_fn <- toupper(fn)
+  if (is.na(sql_fn)) {
+    # An untranslated name is sent through as-is, which suits the many
+    # functions R and SQL share -- but only a name that could be a SQL
+    # function. A dotted one (`as.logical`) parses as a schema-qualified
+    # function and fails with a catalogue error that says nothing about
+    # translation; anything else is the one place a name reached the SQL
+    # unescaped, which matters when `j` is built programmatically.
+    if (!grepl("^[A-Za-z_][A-Za-z0-9_]*$", fn)) {
+      stop(sprintf(paste0(
+        "duckdt: can't translate `%s()`. Compute it in R and use the result, or ",
+        "use a function the database has."
+      ), fn), call. = FALSE)
+    }
+    sql_fn <- toupper(fn)
+  }
   args <- lapply(as.list(expr)[-1], translate_value, cols = cols, env = env, conn = conn, dialect = dialect)
   paste0(sql_fn, "(", paste(unlist(args), collapse = ", "), ")")
 }
@@ -284,6 +398,53 @@ translate_median <- function(expr, cols, env, conn, dialect) {
   alias <- paste0("duckdt_median_", length(tx$windows) + 1L)
   tx$windows <- c(tx$windows, stats::setNames(arg, alias))
   paste0("MAX(", DBI::dbQuoteIdentifier(conn, alias), ")")
+}
+
+# R's `%%` takes the sign of the divisor; both engines' `%` takes the sign of
+# the dividend, so `-5 %% 3` came back as -2 where R gives 1 -- which silently
+# misclassifies every negative row in the common `x %% 2 == 0` idiom. Taking
+# the remainder twice gives R's answer for either sign of either operand.
+translate_modulo <- function(expr, cols, env, conn, dialect) {
+  a <- translate_value(expr[[2]], cols, env, conn, dialect)
+  b <- translate_value(expr[[3]], cols, env, conn, dialect)
+  paste0("(((", a, ") % (", b, ") + (", b, ")) % (", b, "))")
+}
+
+# R rounds a tie to the even number; both engines round it away from zero, so
+# round(0.5) was 1 and round(2.5) was 3 where R gives 0 and 2. Neither engine
+# has a half-to-even builtin, so it is spelled out: round half up, then step
+# back one when the value was exactly a tie and that landed on an odd number.
+translate_round <- function(expr, cols, env, conn, dialect) {
+  a <- call_args(expr, c("x", "digits"))
+  if (is.null(a$x)) stop("duckdt: round() needs a number to round.", call. = FALSE)
+  x <- translate_value(a$x, cols, env, conn, dialect)
+  digits <- if (is.null(a$digits)) NULL else translate_value(a$digits, cols, env, conn, dialect)
+  flt <- if (dialect == "mssql") "FLOAT" else "DOUBLE"
+  scaled <- if (is.null(digits)) {
+    paste0("CAST(", x, " AS ", flt, ")")
+  } else {
+    paste0("(CAST(", x, " AS ", flt, ") * POWER(CAST(10 AS ", flt, "), ", digits, "))")
+  }
+  up <- paste0("FLOOR(", scaled, " + 0.5)")
+  tie <- paste0("(", scaled, " - FLOOR(", scaled, ") = 0.5)")
+  odd <- paste0("(ABS(", up, ") - 2 * FLOOR(ABS(", up, ") / 2) = 1)")
+  even <- paste0("(", up, " - CASE WHEN ", tie, " AND ", odd, " THEN 1 ELSE 0 END)")
+  if (is.null(digits)) return(even)
+  paste0("(", even, " / POWER(CAST(10 AS ", flt, "), ", digits, "))")
+}
+
+# R's max()/min() are variadic; SQL's are aggregates over rows. More than one
+# argument is the row-wise form, which is greatest()/least() -- `max(a, b)`
+# was `MAX(a, b)`, which neither engine has.
+translate_minmax <- function(expr, fn, cols, env, conn, dialect) {
+  args <- as.list(expr)[-1]
+  if (length(args) > 1L) {
+    sql_fn <- if (fn == "max") "greatest" else "least"
+    vals <- vapply(args, translate_value, character(1),
+      cols = cols, env = env, conn = conn, dialect = dialect)
+    return(paste0(sql_fn, "(", paste(vals, collapse = ", "), ")"))
+  }
+  translate_call_default(expr, fn, cols, env, conn, dialect)
 }
 
 translate_mean <- function(expr, cols, env, conn, dialect) {
@@ -380,7 +541,9 @@ translate_cast <- function(expr, fn, cols, env, conn, dialect) {
     },
     as.character = paste0("CAST(", arg, if (mssql) " AS NVARCHAR(4000))" else " AS VARCHAR)"),
     as.Date = ,
-    as.IDate = paste0("CAST(", arg, " AS DATE)")
+    as.IDate = paste0("CAST(", arg, " AS DATE)"),
+    as.POSIXct = ,
+    as.POSIXlt = paste0("CAST(", arg, if (mssql) " AS DATETIME2)" else " AS TIMESTAMP)")
   )
 }
 
@@ -419,14 +582,25 @@ translate_call <- function(expr, cols, env, conn, dialect) {
   val <- function(e) translate_value(e, cols, env, conn, dialect)
   if (!grepl("^[^A-Za-z.]", fn)) expr <- drop_na_rm(expr)
 
+  # A call that reads no column of the table is just a value: evaluate it in R
+  # and send the result as a literal. That is what makes
+  # `as.POSIXct("2020-01-01", tz = "UTC")` and `Sys.Date()` work -- rendering
+  # them as SQL would have to drop the arguments (a time zone, say) that
+  # decide the answer, and the dotted name became `AS.POSIXCT(...)`, which
+  # DuckDB read as a schema-qualified function and could not find.
+  if (!fn %in% c("(", ":") && !any(all.names(expr) %in% c(as.character(cols), ".N"))) {
+    lit <- tryCatch(eval(expr, envir = env), error = function(e) NULL)
+    if (is.atomic(lit) && length(lit) == 1L) return(translate_literal(lit, conn, dialect))
+  }
+
   switch(fn,
     "(" = paste0("(", translate_expr(expr[[2]], cols, env, conn, dialect), ")"),
-    "==" = binop(expr, "=", cols, env, conn, dialect),
-    "!=" = binop(expr, "<>", cols, env, conn, dialect),
-    ">"  = binop(expr, ">", cols, env, conn, dialect),
-    ">=" = binop(expr, ">=", cols, env, conn, dialect),
-    "<"  = binop(expr, "<", cols, env, conn, dialect),
-    "<=" = binop(expr, "<=", cols, env, conn, dialect),
+    "==" = compare(expr, "=", cols, env, conn, dialect),
+    "!=" = compare(expr, "<>", cols, env, conn, dialect),
+    ">"  = compare(expr, ">", cols, env, conn, dialect),
+    ">=" = compare(expr, ">=", cols, env, conn, dialect),
+    "<"  = compare(expr, "<", cols, env, conn, dialect),
+    "<=" = compare(expr, "<=", cols, env, conn, dialect),
     "&"  = ,
     "&&" = logic(expr, "AND", cols, env, conn, dialect),
     "|"  = ,
@@ -464,7 +638,13 @@ translate_call <- function(expr, cols, env, conn, dialect) {
       arg <- expr[[2]]
       sql <- val(arg)
       if (is.call(arg)) sql <- paste0("(", sql, ")")
-      paste0(sql, " IS NULL")
+      # R's is.na() is TRUE for NaN as well as NA; DuckDB's NaN is a value of
+      # its own, so IS NULL alone under-counted a floating-point column.
+      if (is_float_col(arg, cols, dialect)) {
+        paste0("(", sql, " IS NULL OR isnan(", sql, "))")
+      } else {
+        paste0(sql, " IS NULL")
+      }
     },
     "+" = arith(expr, "+", cols, env, conn, dialect),
     "-" = arith(expr, "-", cols, env, conn, dialect),
@@ -477,8 +657,10 @@ translate_call <- function(expr, cols, env, conn, dialect) {
       if (dialect == "mssql") base <- paste0("CAST(", base, " AS FLOAT)")
       paste0("POWER(", base, ", ", val(expr[[3]]), ")")
     },
-    "%%" = paste0("(", val(expr[[2]]), " % ", val(expr[[3]]), ")"),
+    "%%" = translate_modulo(expr, cols, env, conn, dialect),
     "%/%" = paste0("FLOOR(", translate_divide(expr, cols, env, conn, dialect), ")"),
+    "max" = ,
+    "min" = translate_minmax(expr, fn, cols, env, conn, dialect),
     "mean" = translate_mean(expr, cols, env, conn, dialect),
     "median" = translate_median(expr, cols, env, conn, dialect),
     "uniqueN" = paste0("count(DISTINCT ", val(expr[[2]]), ")"),
@@ -494,7 +676,9 @@ translate_call <- function(expr, cols, env, conn, dialect) {
     "as.integer" = ,
     "as.character" = ,
     "as.Date" = ,
-    "as.IDate" = translate_cast(expr, fn, cols, env, conn, dialect),
+    "as.IDate" = ,
+    "as.POSIXct" = ,
+    "as.POSIXlt" = translate_cast(expr, fn, cols, env, conn, dialect),
     "log" = ,
     "log2" = ,
     "log10" = translate_log(expr, fn, cols, env, conn, dialect),
@@ -504,12 +688,7 @@ translate_call <- function(expr, cols, env, conn, dialect) {
     "minute" = ,
     "second" = ,
     "yday" = translate_datepart(expr, fn, cols, env, conn, dialect),
-    "round" = if (dialect == "mssql" && length(expr) == 2) {
-      # T-SQL's ROUND() requires the number of digits.
-      paste0("ROUND(", val(expr[[2]]), ", 0)")
-    } else {
-      translate_call_default(expr, fn, cols, env, conn, dialect)
-    },
+    "round" = translate_round(expr, cols, env, conn, dialect),
     "trunc" = if (dialect == "mssql") {
       paste0("ROUND(", val(expr[[2]]), ", 0, 1)")
     } else {
@@ -529,15 +708,23 @@ translate_expr <- function(expr, cols, env, conn, dialect) {
     nm <- as.character(expr)
     if (nm == ".N") return("count(*)")
     if (is_column(nm, cols)) return(as.character(DBI::dbQuoteIdentifier(conn, nm)))
-    val <- tryCatch(
-      get(nm, envir = env),
-      error = function(e) {
-        stop(sprintf(
-          "duckdt: could not resolve `%s` (not a column and not found in the calling environment)",
-          nm
-        ), call. = FALSE)
-      }
-    )
+    unresolved <- function(detail = "") {
+      stop(sprintf(
+        "duckdt: could not resolve `%s` (not a column%s)", nm,
+        if (nzchar(detail)) detail else " and not found in the calling environment"
+      ), call. = FALSE)
+    }
+    val <- tryCatch(get(nm, envir = env), error = function(e) unresolved())
+    # get() finds functions too, so a mistyped column name that happens to
+    # match one (`c`, `t`, `q`) used to reach translate_literal() and die with
+    # "cannot coerce type 'builtin'".
+    if (!is.atomic(val)) unresolved(sprintf(", and `%s` in the calling environment is not a value", nm))
+    if (length(val) != 1L) {
+      stop(sprintf(
+        "duckdt: `%s` has %d values, and only a single value can be used here.",
+        nm, length(val)
+      ), call. = FALSE)
+    }
     return(translate_literal(val, conn, dialect))
   }
 
@@ -572,7 +759,22 @@ translate_order <- function(expr, cols, env, conn, dialect) {
       desc <- !desc
       k <- k[[2]]
     }
-    sql <- translate_value(k, cols, env, conn, dialect)
+    # A non-column symbol here would otherwise become a bare literal, and a
+    # number in an ORDER BY is a select-list position: `k <- 2; d[order(k)]`
+    # quietly sorted by the second column. A variable holding column names is
+    # what data.table accepts, so resolve that and refuse anything else.
+    sql <- if (is.symbol(k) && !is_column(as.character(k), cols)) {
+      nm <- translate_as_column_names(k, cols, env)
+      if (length(nm) != 1L) {
+        stop(sprintf(
+          "duckdt: order(): `%s` is not a column of this table, and does not name one.",
+          paste(deparse(k), collapse = " ")
+        ), call. = FALSE)
+      }
+      as.character(DBI::dbQuoteIdentifier(conn, nm))
+    } else {
+      translate_value(k, cols, env, conn, dialect)
+    }
     dir <- if (desc) "DESC" else "ASC"
     if (dialect == "mssql") {
       c(paste0("CASE WHEN ", sql, " IS NULL THEN ", if (na_last) "1 ELSE 0" else "0 ELSE 1", " END"),
@@ -585,12 +787,17 @@ translate_order <- function(expr, cols, env, conn, dialect) {
 
 # `j` translation: missing -> *, bare column, or .()/list(...) with named/computed entries.
 translate_select <- function(expr, cols, env, conn, dialect) {
-  if (is.call(expr) && as.character(expr[[1]]) %in% c(".", "list")) {
+  if (is.call(expr) && as.character(expr[[1]])[1] %in% c(".", "list")) {
     args <- as.list(expr)[-1]
     nms <- names(args)
     if (is.null(nms)) nms <- rep("", length(args))
     parts <- character(length(args))
     aliases <- character(length(args))
+    # Which entries are a bare column, for the `by` de-duplication in
+    # duckdt_select_sql(): matching on the alias alone threw away a computed
+    # entry that happened to be named after a grouping column, so
+    # `d[, .(g = max(g)), by = g]` lost the max().
+    bare <- logical(length(args))
     for (i in seq_along(args)) {
       a <- args[[i]]
       if (is.symbol(a) && as.character(a) == ".N") {
@@ -604,6 +811,7 @@ translate_select <- function(expr, cols, env, conn, dialect) {
       } else if (is.symbol(a) && is_column(as.character(a), cols)) {
         alias <- as.character(a)
         parts[i] <- sql
+        bare[i] <- TRUE
       } else if (is.symbol(a) && as.character(a) == ".N") {
         alias <- "N"
         parts[i] <- paste0(sql, " AS ", DBI::dbQuoteIdentifier(conn, alias))
@@ -613,17 +821,30 @@ translate_select <- function(expr, cols, env, conn, dialect) {
       }
       aliases[i] <- alias
     }
-    return(list(parts = parts, aliases = aliases))
+    return(list(parts = parts, aliases = aliases, bare = bare))
   }
 
   if (is.symbol(expr)) {
     nm <- as.character(expr)
     if (nm == ".N") {
-      return(list(parts = paste0("count(*) AS ", DBI::dbQuoteIdentifier(conn, "N")), aliases = "N"))
+      return(list(parts = paste0("count(*) AS ", DBI::dbQuoteIdentifier(conn, "N")),
+        aliases = "N", bare = FALSE))
     }
     if (is_column(nm, cols)) {
-      return(list(parts = as.character(DBI::dbQuoteIdentifier(conn, nm)), aliases = nm))
+      return(list(parts = as.character(DBI::dbQuoteIdentifier(conn, nm)),
+        aliases = nm, bare = TRUE))
     }
+  }
+
+  # A character vector of column names, bare or in a variable: `d[, cols_var]`
+  # and `d[, c("a", "b")]`, both of which used to be rejected outright.
+  picked <- translate_as_column_names(expr, cols, env)
+  if (!is.null(picked)) {
+    return(list(
+      parts = vapply(picked, function(n) as.character(DBI::dbQuoteIdentifier(conn, n)),
+        character(1), USE.NAMES = FALSE),
+      aliases = picked, bare = rep(TRUE, length(picked))
+    ))
   }
 
   stop("duckdt: unsupported `j` expression: ", paste(deparse(expr), collapse = " "),
@@ -632,13 +853,19 @@ translate_select <- function(expr, cols, env, conn, dialect) {
 
 # `by` translation: character vector, bare column, or .()/list(...)/c(...).
 translate_by <- function(expr, cols, env, conn, dialect) {
-  if (is.character(expr)) {
-    aliases <- expr
-    parts <- vapply(expr, function(nm) as.character(DBI::dbQuoteIdentifier(conn, nm)), character(1))
-    return(list(parts = unname(parts), aliases = aliases, group_parts = unname(parts)))
+  # A character vector of column names, written out (`by = "g"`,
+  # `by = c("a", "b")`) or held in a variable (`by = gv`, `by = c(gv)`), as
+  # data.table accepts. Without this, `by = gv` grouped by an identifier
+  # called "gv", and `by = c(gv)` grouped by the string 'g' -- a constant, so
+  # the query returned a single row for the whole table.
+  named <- translate_as_column_names(expr, cols, env)
+  if (!is.null(named)) {
+    parts <- vapply(named, function(nm) as.character(DBI::dbQuoteIdentifier(conn, nm)),
+      character(1), USE.NAMES = FALSE)
+    return(list(parts = parts, aliases = named, group_parts = parts))
   }
 
-  if (is.call(expr) && as.character(expr[[1]]) %in% c(".", "list", "c")) {
+  if (is.call(expr) && as.character(expr[[1]])[1] %in% c(".", "list", "c")) {
     args <- as.list(expr)[-1]
     nms <- names(args)
     if (is.null(nms)) nms <- rep("", length(args))
@@ -663,11 +890,20 @@ translate_by <- function(expr, cols, env, conn, dialect) {
     return(list(parts = parts, aliases = aliases, group_parts = group_parts))
   }
 
-  if (is.symbol(expr)) {
+  if (is.symbol(expr) && is_column(as.character(expr), cols)) {
     nm <- as.character(expr)
     part <- as.character(DBI::dbQuoteIdentifier(conn, nm))
     return(list(parts = part, aliases = nm, group_parts = part))
   }
 
+  # Everything that could legitimately be a column or an expression has been
+  # tried, so say so here rather than quoting the name and letting the
+  # database report a column it has never heard of.
+  if (is.symbol(expr) || is.character(expr)) {
+    stop(sprintf(paste0(
+      "duckdt: `by = %s` is not a column of this table, and does not name one. ",
+      "Group by a column, a character vector of column names, or `.(name = expr)`."
+    ), paste(deparse(expr), collapse = " ")), call. = FALSE)
+  }
   stop("duckdt: unsupported `by` expression: ", paste(deparse(expr), collapse = " "), call. = FALSE)
 }

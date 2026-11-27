@@ -38,7 +38,15 @@
 #' @export
 duckdt_connect <- function(dbdir = ":memory:", read_only = FALSE, quiet = FALSE, ...) {
   conn <- DBI::dbConnect(duckdb::duckdb(dbdir = dbdir, read_only = read_only, ...))
-  if (!quiet) duckdt_connect_message(conn, dbdir)
+  # The summary is a courtesy; it must never cost the connection it is
+  # describing. Anything that goes wrong in it would otherwise propagate out
+  # of here with `conn` open and unreachable -- and, for a file database,
+  # still holding the lock.
+  if (!quiet) {
+    tryCatch(duckdt_connect_message(conn, dbdir), error = function(e) {
+      cli::cli_inform(c("v" = "Connected to DuckDB."))
+    })
+  }
   conn
 }
 
@@ -62,10 +70,14 @@ duckdt_disconnect <- function(conn, shutdown = TRUE) {
 # ---- messages --------------------------------------------------------------
 
 duckdt_connect_message <- function(conn, dbdir = NULL) {
+  # cli evaluates `{...}` in a message as R code, so a name or a path from
+  # the database can't be pasted into the template: a table called `t{x}`
+  # made this throw "object 'x' not found". Everything that comes from
+  # outside is passed as a value for cli to format instead.
   where <- if (is.null(dbdir) || identical(dbdir, ":memory:")) {
     "an in-memory database"
   } else {
-    paste0("{.file ", dbdir, "}")
+    "{.file {dbdir}}"
   }
   tabs <- tryCatch(as.data.frame(duckdt_tables(conn)), error = function(e) NULL)
 
@@ -73,13 +85,15 @@ duckdt_connect_message <- function(conn, dbdir = NULL) {
   if (!is.null(tabs) && nrow(tabs)) {
     names <- tabs$name
     shown <- utils::head(names, 6)
+    extra <- length(names) - length(shown)
+    first <- names[1]
     msg <- c(msg, "i" = paste0(
-      "{nrow(tabs)} table{?s}: {.val ", paste(shown, collapse = "}, {.val "), "}",
-      if (length(names) > length(shown)) sprintf(" and %d more", length(names) - length(shown)) else ""
+      "{nrow(tabs)} table{?s}: {.val {shown}}",
+      if (extra > 0) " and {extra} more" else ""
     ))
     msg <- c(msg,
       ">" = "{.code dbdt_erd(con)} to explore the tables and how they connect",
-      ">" = paste0("{.code dbdt(con, \"", names[1], "\")} to query one with data.table syntax")
+      ">" = '{.code dbdt(con, "{first}")} to query one with data.table syntax'
     )
   } else {
     msg <- c(msg,

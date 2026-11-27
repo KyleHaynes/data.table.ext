@@ -46,12 +46,29 @@ as.duckdt <- function(x, conn = NULL, name = NULL, overwrite = FALSE, copy = FAL
     duckdt_hint_erd()
   }
 
+  # `duckdb_register()` puts its view in the temporary catalogue, which
+  # DuckDB resolves before the database's own, so registering over the name of
+  # an existing table shadowed it for the rest of the session -- with no
+  # error, even though `overwrite` was FALSE, and with the real table no
+  # longer reachable by that name.
+  if (!overwrite && duckdt_object_exists(conn, name, duckdt_dialect(conn))) {
+    stop(sprintf(paste0(
+      "duckdt: '%s' already exists on this connection. Pass `overwrite = TRUE` to ",
+      "replace it, or give another `name`."
+    ), name), call. = FALSE)
+  }
+
   if (copy) {
     if (duckdt_dialect(conn) == "duckdb") {
-      src_name <- paste0(name, "_src")
+      # A random staging name, so this can't shadow a table of the user's
+      # for the duration of the call either.
+      src_name <- duckdt_staging_name("as")
       qsrc <- DBI::dbQuoteIdentifier(conn, src_name)
       duckdb::duckdb_register(conn, src_name, x)
       on.exit(try(duckdb::duckdb_unregister(conn, src_name), silent = TRUE), add = TRUE)
+      # CREATE OR REPLACE TABLE won't replace an object of another type, so a
+      # previous zero-copy registration of this name has to go first.
+      if (overwrite) try(duckdb::duckdb_unregister(conn, name), silent = TRUE)
       create_sql <- if (overwrite) "CREATE OR REPLACE TABLE " else "CREATE TABLE "
       duckdt_execute(conn, paste0(
         create_sql, DBI::dbQuoteIdentifier(conn, name), " AS SELECT * FROM ", qsrc
@@ -68,10 +85,10 @@ as.duckdt <- function(x, conn = NULL, name = NULL, overwrite = FALSE, copy = FAL
         "into this connection instead.", call. = FALSE
       )
     }
-    if (overwrite) {
-      try(duckdb::duckdb_unregister(conn, name), silent = TRUE)
-    }
-    duckdb::duckdb_register(conn, name, x)
+    # duckdb_register()'s own `overwrite` replaces a previous registration of
+    # the same name; the try(unregister) it replaces hid the one error that
+    # would have shown a mismatch.
+    duckdb::duckdb_register(conn, name, x, overwrite = isTRUE(overwrite))
     materialized <- FALSE
   }
 

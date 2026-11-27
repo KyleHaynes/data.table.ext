@@ -76,8 +76,14 @@ duckdt_dm_query <- function(dm, tables, columns = NULL, where = NULL, limit = NU
   }))
   if (!length(select)) select <- "  *"
 
+  # An explorer's cleared number box arrives as NA, which used to be pasted
+  # in as the literal `LIMIT NA`; so does anything past R's integer range.
+  if (!is.null(limit) && (length(limit) != 1L || is.na(limit))) {
+    stop("duckdt_dm_query: `limit` must be NULL or a single number.", call. = FALSE)
+  }
+  limit_sql <- if (is.null(limit)) NULL else duckdt_row_count_sql(limit)
   # T-SQL has no LIMIT; it caps rows with TOP after SELECT.
-  top <- if (!is.null(limit) && dialect == "mssql") paste0(" TOP (", as.integer(limit), ")") else ""
+  top <- if (!is.null(limit_sql) && dialect == "mssql") paste0(" TOP (", limit_sql, ")") else ""
   sql <- paste0(
     "SELECT", top, "\n", paste(select, collapse = ",\n"),
     "\nFROM ", duckdt_qualified(tabs, plan$order[1]), " AS ", alias[[plan$order[1]]]
@@ -94,7 +100,7 @@ duckdt_dm_query <- function(dm, tables, columns = NULL, where = NULL, limit = NU
     )
   }
   if (!is.null(where) && nzchar(where)) sql <- paste0(sql, "\nWHERE ", where)
-  if (!is.null(limit) && dialect != "mssql") sql <- paste0(sql, "\nLIMIT ", as.integer(limit))
+  if (!is.null(limit_sql) && dialect != "mssql") sql <- paste0(sql, "\nLIMIT ", limit_sql)
 
   attr(sql, "unjoined") <- plan$unjoined
   sql
@@ -106,11 +112,16 @@ duckdt_quote <- function(x) paste0('"', gsub('"', '""', x, fixed = TRUE), '"')
 
 duckdt_qualified <- function(tabs, table) {
   i <- match(table, tabs$table)
-  if (is.na(tabs$schema[i])) {
-    duckdt_quote(tabs$name[i])
-  } else {
-    paste0(duckdt_quote(tabs$schema[i]), ".", duckdt_quote(tabs$name[i]))
-  }
+  catalog <- if (is.null(tabs$catalog)) NA_character_ else tabs$catalog[i]
+  parts <- c(
+    # The catalogue only when it is needed to reach the table: an attached
+    # DuckDB database. Naming the current one would be harmless but noisy.
+    if (!is.na(catalog) && !is.na(tabs$schema[i]) && anyDuplicated(
+      paste0(tabs$schema, ".", tabs$name)[!is.na(tabs$schema)])) catalog,
+    if (!is.na(tabs$schema[i])) tabs$schema[i],
+    tabs$name[i]
+  )
+  paste(vapply(parts, duckdt_quote, character(1), USE.NAMES = FALSE), collapse = ".")
 }
 
 duckdt_query_aliases <- function(tabs) {

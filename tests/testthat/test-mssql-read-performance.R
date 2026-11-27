@@ -18,7 +18,7 @@ test_that("catalogue queries avoid reserved aliases and filter tables on the ser
   }, .package = "DBI")
 
   expect_setequal(dbdt_tables(con)$name, c("parent", "other_table"))
-  expect_identical(names(dbdt_tables(con)), c("schema", "name", "type"))
+  expect_identical(names(dbdt_tables(con)), c("schema", "name", "type", "catalog"))
   statements <- character()
   out <- dbdt_schema(con, "parent")
   expect_identical(out$table, "parent")

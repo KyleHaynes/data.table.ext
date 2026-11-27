@@ -171,7 +171,7 @@ A few results differ from R in ways that follow from SQL:
 
 ## Grouping: `by` {#by}
 
-`by` takes a bare column, a character vector, or `.()`, `list()` or `c()`. Give a computed group a name and it becomes a column of the result:
+`by` takes a bare column, a character vector, or `.()`, `list()` or `c()`. A variable holding column names works too -- `gv <- "customer_id"; d[, .N, by = gv]` -- as does `by = c(gv)`. Give a computed group a name and it becomes a column of the result:
 
 ```{r}
 orders[, .(n = .N), by = .(year = year(ordered_on), customer_id)][order(customer_id)]
@@ -191,6 +191,8 @@ customers[, .(mean_id = mean(customer_id, na.rm = TRUE))]
 
 `ifelse()` and `fifelse()` keep R's rule that a missing test gives a missing result, rather than SQL's habit of falling through to the "no" branch.
 
+DuckDB has a `NaN` that is a value of its own, distinct from `NULL`, and it compares as a number sorting above every other. R calls it missing, so `duckdt` does too: `is.na(x)` is true for a `NaN` as well as a `NULL`, and `x != 1`, `x > 1` and `x >= 1` leave a `NaN` row out, the way `data.table` does. `dbdt_profile()` counts it as missing as well.
+
 ## Ordering and row positions {#ordering}
 
 DuckDB tables have no inherent row order. `order()` in `i` sorts in the database, as `ORDER BY`: `-x` or `decreasing = TRUE` sort descending, and missing values go last, as in R.
@@ -205,7 +207,9 @@ Sorting a query in `i` is all-or-nothing, since `i` can hold either a filter or 
 items[price > 5, .(label, price)][order(-price)]
 ```
 
-`order()` can't be combined with `by` (sort the grouped result instead), and row positions such as `d[1:5]` aren't supported; use `head()`. Without an `order()`, expect no particular row order from any query.
+`order()` can't be combined with `by` (sort the grouped result instead). A variable holding a column name works as a sort key (`order(gv)`); anything else that isn't a column is an error, because a bare number in a SQL `ORDER BY` is a column *position*, not a value.
+
+Row positions such as `d[1:5]` or `d[2]` aren't supported and say so -- use `head()`, `tail()` or a condition. Without an `order()`, expect no particular row order from any query.
 
 ## Peeking and sampling {#peeking}
 

@@ -88,7 +88,8 @@ duckdt_drop <- function(x, force = FALSE) {
       call. = FALSE
     )
   }
-  duckdt_drop_table(x$conn, x$tbl, duckdt_dialect(x$conn))
+  duckdt_drop_table(x$conn, x$tbl, duckdt_dialect(x$conn),
+    schema = x$schema, temporary = isTRUE(x$temporary))
   invisible(NULL)
 }
 
@@ -121,25 +122,45 @@ duckdt_staging_name <- function(label) {
 
 duckdt_create_temp <- function(conn, name, sql, dialect) {
   qname <- DBI::dbQuoteIdentifier(conn, name)
+  # Whichever engine, a name that already belongs to something must not be
+  # taken over. On SQL Server the "temporary" table is an ordinary one, so
+  # replacing it destroys real data. On DuckDB a temporary table shadows a
+  # base table of the same name for the rest of the session, so `dbdt_temp(d,
+  # name = "orders")` quietly made every later read of `orders` -- through
+  # existing handles included -- return the subset instead of the table.
+  if (!name %in% duckdt_env$temp_tables && duckdt_object_exists(conn, name, dialect)) {
+    stop(sprintf(paste0(
+      "duckdt_temp: '%s' already exists, and this session did not create it. ",
+      "Pick another `name`, or drop it yourself if it is yours to drop."
+    ), name), call. = FALSE)
+  }
   if (dialect == "mssql") {
-    # On SQL Server the "temporary" table is an ordinary one, so replacing
-    # whatever already has this name could destroy real data. Only a table
-    # this session made with dbdt_temp() may be replaced.
-    if (!name %in% duckdt_env$temp_tables && duckdt_mssql_exists(conn, name)) {
-      stop(sprintf(paste0(
-        "duckdt_temp: a table named '%s' already exists, and this session did not ",
-        "create it. Pick another `name`, or drop it yourself if it is yours to drop."
-      ), name), call. = FALSE)
-    }
     # T-SQL has no CREATE TEMP TABLE ... AS; SELECT ... INTO is the
     # equivalent, and a derived table needs an alias.
     duckdt_drop_table(conn, name, dialect)
     duckdt_execute(conn, paste0("SELECT * INTO ", qname, " FROM (", sql, ") AS duckdt_src"))
-    duckdt_env$temp_tables <- union(duckdt_env$temp_tables, name)
   } else {
     duckdt_execute(conn, paste0("CREATE OR REPLACE TEMP TABLE ", qname, " AS ", sql))
   }
+  duckdt_env$temp_tables <- union(duckdt_env$temp_tables, name)
   invisible(NULL)
+}
+
+# Is anything of this name already reachable on `conn`? Unanswerable (an
+# error) counts as no, matching the IF OBJECT_ID(...) guard every SQL Server
+# drop already has.
+duckdt_object_exists <- function(conn, name, dialect) {
+  if (dialect == "mssql") return(duckdt_mssql_exists(conn, name))
+  qname <- DBI::dbQuoteString(conn, name)
+  res <- tryCatch(
+    duckdt_get_query(conn, paste0(
+      "SELECT 1 AS found FROM duckdb_tables() WHERE table_name = ", qname,
+      " UNION ALL SELECT 1 FROM duckdb_views() WHERE view_name = ", qname,
+      " AND NOT internal"
+    )),
+    error = function(e) NULL
+  )
+  is.data.frame(res) && nrow(res) > 0
 }
 
 # Does an object of this name exist? Unanswerable (an error) counts as no,
@@ -154,13 +175,32 @@ duckdt_mssql_exists <- function(conn, name) {
   is.data.frame(res) && nrow(res) == 1L && !is.na(res[[1]][1])
 }
 
-duckdt_drop_table <- function(conn, name, dialect) {
-  qname <- DBI::dbQuoteIdentifier(conn, name)
+# Drop one table, by the name that identifies it and nothing else.
+#
+# A bare name was wrong twice over. With a schema, `DROP TABLE "orders"`
+# resolved in the default schema, so dropping a handle on `sales.orders` took
+# `main.orders` -- someone else's table -- and said nothing. And a DuckDB
+# temporary table shadows a base table of the same name, so once the
+# temporary one was gone a second drop of the same handle reached the base
+# table underneath it.
+duckdt_drop_table <- function(conn, name, dialect, schema = NULL, temporary = FALSE) {
   if (dialect == "mssql") {
-    qname_str <- DBI::dbQuoteString(conn, name)
-    duckdt_execute(conn, paste0("IF OBJECT_ID(", qname_str, ", 'U') IS NOT NULL DROP TABLE ", qname))
+    full <- if (is.null(schema)) name else paste0(schema, ".", name)
+    qname <- DBI::dbQuoteIdentifier(
+      conn, if (is.null(schema)) name else DBI::Id(schema = schema, table = name))
+    duckdt_execute(conn, paste0(
+      "IF OBJECT_ID(", DBI::dbQuoteString(conn, full), ", 'U') IS NOT NULL DROP TABLE ", qname))
   } else {
-    duckdt_execute(conn, paste0("DROP TABLE IF EXISTS ", qname))
+    id <- if (isTRUE(temporary)) {
+      # DuckDB keeps temporary objects in their own catalogue, `temp`, whose
+      # one schema is `main`.
+      DBI::Id(catalog = "temp", schema = "main", table = name)
+    } else if (is.null(schema)) {
+      name
+    } else {
+      DBI::Id(schema = schema, table = name)
+    }
+    duckdt_execute(conn, paste0("DROP TABLE IF EXISTS ", DBI::dbQuoteIdentifier(conn, id)))
   }
   invisible(NULL)
 }
