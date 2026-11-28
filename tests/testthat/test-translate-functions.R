@@ -152,8 +152,13 @@ test_that("SQL Server: mean, division, powers and rounding avoid integer arithme
   expect_equal(tm(quote(mean(x))), 'AVG(CAST("x" AS FLOAT))')
   expect_equal(tm(quote(x / y)), 'CAST("x" AS FLOAT) / "y"')
   expect_equal(tm(quote(x^2)), 'POWER(CAST("x" AS FLOAT), 2)')
-  expect_equal(tm(quote(round(x))), 'ROUND("x", 0)')
-  expect_equal(tm(quote(round(x, 2))), 'ROUND("x", 2)')
+  # R rounds a tie to the even number; T-SQL's ROUND() rounds it away from
+  # zero, so the half-to-even rule is spelled out instead of handed to
+  # ROUND(). Asserted structurally -- the expression itself is long, and
+  # test-nan-and-rounding.R checks the values it produces on DuckDB.
+  expect_false(startsWith(tm(quote(round(x))), "ROUND("))
+  expect_match(tm(quote(round(x))), "FLOOR(CAST(\"x\" AS FLOAT))", fixed = TRUE)
+  expect_match(tm(quote(round(x, 2))), "POWER(CAST(10 AS FLOAT), 2)", fixed = TRUE)
   expect_equal(tm(quote(trunc(x))), 'ROUND("x", 0, 1)')
   expect_equal(tm(quote(log(x))), 'LOG("x")')
   expect_equal(tm(quote(log(x, 2))), 'LOG("x", 2)')

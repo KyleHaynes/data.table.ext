@@ -6,7 +6,7 @@ test_that("duckdt_tables() lists tables and views, excluding internal schemas", 
 
   out <- duckdt_tables(con)
   expect_s3_class(out, "data.table")
-  expect_setequal(names(out), c("schema", "name", "type"))
+  expect_setequal(names(out), c("schema", "name", "type", "catalog"))
   expect_true(all(c("t1", "v1") %in% out$name))
   expect_equal(out$type[out$name == "t1"], "BASE TABLE")
   expect_equal(out$type[out$name == "v1"], "VIEW")
@@ -26,7 +26,8 @@ test_that("duckdt_schema() lists columns with type and primary_key flag, optiona
   DBI::dbExecute(con, "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER)")
 
   out <- duckdt_schema(con)
-  expect_setequal(names(out), c("schema", "table", "column", "type", "ordinal_position", "primary_key"))
+  expect_setequal(names(out), c("schema", "table", "column", "type", "ordinal_position",
+    "primary_key", "key_pos", "catalog"))
   expect_true(all(c("parent", "child") %in% out$table))
   expect_true(out$primary_key[out$table == "parent" & out$column == "id"])
   expect_false(out$primary_key[out$table == "parent" & out$column == "name"])

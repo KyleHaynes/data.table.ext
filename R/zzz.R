@@ -23,13 +23,18 @@ duckdt_env <- new.env(parent = emptyenv())
 
     if (isTRUE(getOption("duckdt.quiet"))) return(invisible())
 
+    guides <- tools::getVignetteInfo(package = pkgname)
+    available <- nzchar(guides[, "PDF"]) &
+        file.exists(file.path(guides[, "Dir"], "doc", guides[, "PDF"]))
+
     # One packageStartupMessage() so suppressPackageStartupMessages() silences
     # all of it (cli's own cli_*() output is a different kind of message).
     packageStartupMessage(paste(
         ext_banner_lines(
             version = as.character(utils::packageVersion(pkgname)),
             width = min(cli::console_width(), 100L),
-            unicode = cli::is_utf8_output()
+            unicode = cli::is_utf8_output(),
+            vignette_topics = guides[available, "Topic"]
         ),
         collapse = "\n"
     ))

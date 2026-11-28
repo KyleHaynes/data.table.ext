@@ -15,7 +15,10 @@ used).}
 }
 \value{
 A \code{data.table} with one row per table/view: \code{schema}, \code{name},
-\code{type} (\code{"BASE TABLE"} or \code{"VIEW"}).
+\code{type} (\code{"BASE TABLE"} or \code{"VIEW"}), and \code{catalog} -- the database the
+object belongs to, which tells two same-named tables in attached DuckDB
+databases apart (\code{NA} on SQL Server). This session's DuckDB temporary
+tables are left out: they are scratch space, not part of the database.
 }
 \description{
 Queries the portable \code{information_schema.tables} view, so this works

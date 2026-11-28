@@ -40,9 +40,16 @@ duckdt_select_list <- function(conn, keep, tbl) {
 }
 
 duckdt_binary_cols <- function(x) {
+  cache <- x$meta
+  if (is.environment(cache) && !is.null(cache$binary_cols)) return(cache$binary_cols)
   types <- duckdt_meta(x)
   if (!nrow(types)) return(character(0))
-  unique(types$column[duckdt_is_binary_type(types$type, duckdt_dialect(x$conn))])
+  out <- unique(types$column[duckdt_is_binary_type(types$type, duckdt_dialect(x$conn))])
+  # A regex over every column's type, on every `[`, print(), head(), tail(),
+  # sample() and as.data.table() -- almost always to answer "none". Cleared
+  # with the types by duckdt_meta_reset().
+  if (is.environment(cache)) cache$binary_cols <- out
+  out
 }
 
 # information_schema.columns is the one column catalogue both DuckDB and MS
@@ -55,18 +62,29 @@ duckdt_column_types <- function(conn, table, schema = NULL) {
   none <- data.frame(column = character(0), type = character(0))
   res <- tryCatch(
     duckdt_get_query(conn, paste0(
-      "SELECT column_name AS \"column\", data_type AS \"type\"",
+      "SELECT column_name AS \"column\", data_type AS \"type\", table_catalog AS \"catalog\"",
       " FROM information_schema.columns WHERE table_name = ",
       DBI::dbQuoteString(conn, table),
-      if (!is.null(schema)) paste0(" AND table_schema = ", DBI::dbQuoteString(conn, schema)),
+      # Only the object the name resolves to -- see duckdt_resolve_filter().
+      duckdt_resolve_filter(conn, schema),
       " ORDER BY ordinal_position"
     )),
     error = function(e) none
   )
   if (!is.data.frame(res) || !nrow(res) || ncol(res) < 2) return(none)
   # Rename by position: drivers may hand catalogue names back in upper case.
-  data.frame(column = as.character(res[[1]]), type = as.character(res[[2]]),
+  out <- data.frame(column = as.character(res[[1]]), type = as.character(res[[2]]),
     stringsAsFactors = FALSE)
+  if (ncol(res) >= 3) {
+    # A temporary table shadows a base one of the same name, so when the
+    # filter above leaves both, the temporary one's columns are what a query
+    # sees. Without this they came back concatenated.
+    catalog <- as.character(res[[3]])
+    keep <- if (any(catalog == "temp")) catalog == "temp" else catalog == catalog[1]
+    out <- out[keep, , drop = FALSE]
+    rownames(out) <- NULL
+  }
+  out
 }
 
 # `data_type` is the bare type name in both catalogues -- "varbinary", not

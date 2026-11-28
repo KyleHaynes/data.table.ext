@@ -5,20 +5,33 @@
 \alias{dbdt_csv}
 \title{Open a CSV file as a duckdt view}
 \usage{
-duckdt_csv(path, conn = NULL, name = NULL, ...)
+duckdt_csv(path, conn = NULL, name = NULL, overwrite = FALSE, ...)
 
-dbdt_csv(path, conn = NULL, name = NULL, ...)
+dbdt_csv(path, conn = NULL, name = NULL, overwrite = FALSE, ...)
 }
 \arguments{
-\item{path}{Path to one or more CSV files.}
+\item{path}{Path to one or more CSV files. A glob (\code{"data/*.csv"}) is
+expanded by DuckDB.}
 
 \item{conn}{A \code{DBI} connection to DuckDB; a new in-memory one is created
 if \code{NULL}.}
 
-\item{name}{View name to use inside DuckDB. Defaults to the file's base
-name.}
+\item{name}{View name to use inside DuckDB. Defaults to a name derived
+from \code{path}.}
 
-\item{...}{Currently unused.}
+\item{overwrite}{Replace an existing view of the same \code{name}. Default
+\code{FALSE}, which errors instead -- two files opened under one name would
+otherwise leave the first handle reading the second file's rows.}
+
+\item{...}{Reader options, passed to \code{read_csv_auto}/\code{read_parquet} as
+named arguments. \code{TRUE}/\code{FALSE} become \code{true}/\code{false}, a named character
+vector becomes a struct (for \code{types} and \code{columns}), and anything else
+is sent as a literal. Use these when the defaults don't fit the file:
+\code{all_varchar = TRUE} or \code{types = c(id = "VARCHAR")} for a column the
+sniffer gets wrong, \code{sample_size = -1} to make it read everything,
+\code{delim = "|"}, \code{header = FALSE}, \code{filename = TRUE} to see which file a
+row came from. \code{union_by_name} defaults to \code{TRUE} when \code{path} names more
+than one file, so columns line up by name rather than by position.}
 }
 \value{
 A \code{"duckdt"} object (a view, i.e. not writable via \verb{:=}).
@@ -30,9 +43,19 @@ DuckDB, \code{fread}-style ergonomics included. This is inherently DuckDB-only
 (there's no MS SQL Server equivalent of \code{read_csv_auto}); the resulting
 \code{"duckdt"} handle can still be pointed at from a DuckDB connection only.
 }
+\details{
+The view is a \code{TEMP} view: it belongs to the connection and disappears
+with it, so opening a file against a persistent \code{.duckdb} database doesn't
+leave a view behind in it pointing at a path that may be gone by the next
+session. That also means this works on a \code{read_only = TRUE} connection.
+}
 \examples{
 tmp <- tempfile(fileext = ".csv")
 data.table::fwrite(datasets::iris, tmp)
 v <- dbdt_csv(tmp)
 v[, .N, by = Species]
+
+# A column the sniffer would read as a number, kept as text:
+v2 <- dbdt_csv(tmp, name = "iris_text", all_varchar = TRUE)
+head(v2, 2)
 }

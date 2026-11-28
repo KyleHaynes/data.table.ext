@@ -1,0 +1,124 @@
+---
+title: "Saving and finding datasets with DuckDB"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Saving and finding datasets with DuckDB}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(comment = "#>", collapse = TRUE)
+snapshot_dir <- tempfile("duckdb-vignette-")
+dir.create(snapshot_dir)
+knitr::opts_knit$set(root.dir = snapshot_dir)
+old_options <- options(duckdt.history_dir = NULL)
+```
+
+Suppose a colleague asks for the orders behind a quarterly report. Save the
+orders once, with a description you can search for later. You can reopen the
+whole table in R or ask DuckDB for just the totals your colleague needs.
+The examples run in a temporary working directory when the vignette is built.
+
+## Save the orders
+
+```{r save}
+suppressPackageStartupMessages(library(data.table.ext))
+library(data.table)
+
+orders <- data.table(
+  order_id = 101:104,
+  region = c("north", "south", "north", "south"),
+  total = c(120, 75, 80, 150),
+  tags = list(c("web", "gift"), "shop", character(), "web")
+)
+path <- dbdt_save(orders, description = "Q1 closed orders")
+basename(path)
+```
+
+This creates `orders.duckdb` with one table named `data`. The `tags` column
+holds a variable number of strings for each order. The strings remain a native
+DuckDB list column. To keep a second version, give it a fresh path such as
+`"orders-q2.duckdb"`. An existing file is protected from replacement.
+
+## Find a previous save
+
+```{r history}
+history <- dbdt_history()
+history[, .(saved_at, user, host, object, table, rows, columns, description)]
+match_q1 <- history[description == "Q1 closed orders"][1L]
+saved_orders <- dbdt_read(match_q1$path)
+saved_orders[, .(order_id, tags)]
+```
+
+By default, each working directory has its own `.duckdt-history` directory.
+Each entry records an absolute database path so it can be opened from another
+working directory. Entries keep their original paths if you move a file.
+
+## Query the file without loading every order
+
+```{r query}
+con <- dbdt_connect(match_q1$path, read_only = TRUE, quiet = TRUE)
+dbdt_tables(con)
+dbdt_schema(con, table = "data")[, .(column, type)]
+
+d <- dbdt(con, "data")
+head(d, 2)
+d[total >= 100, .(revenue = sum(total)), by = region]
+DBI::dbGetQuery(con, "SELECT order_id FROM data WHERE list_contains(tags, 'gift')")
+dbdt_disconnect(con)
+```
+
+`dbdt_schema()` reads the column names and SQL types from the file.
+The grouped query returns one row per matching region. The SQL example
+uses the stored list column to pick out gift orders.
+
+## Keep related tables together
+
+```{r bundle}
+regions <- data.table(region = c("north", "south"), manager = c("Ana", "Sam"))
+report <- list(orders = orders, regions = regions)
+report_path <- dbdt_save(report, "q1-report.duckdb", description = "Q1 reporting inputs")
+dbdt_history()[path == report_path, .(save_id, table, rows, columns)]
+dbdt_read(report_path, table = "regions")
+```
+
+List names become table names. An unnamed element gets a name based on its
+position, such as `item_2`. Each element must be a data.frame or data.table.
+With multiple tables in the file, pass a table name to `dbdt_read()` or use
+SQL to join them directly.
+
+```{r join}
+con <- dbdt_connect(report_path, read_only = TRUE, quiet = TRUE)
+DBI::dbGetQuery(con, "
+  SELECT r.manager, sum(o.total) AS revenue
+  FROM orders AS o JOIN regions AS r USING (region)
+  GROUP BY r.manager ORDER BY r.manager
+")
+dbdt_disconnect(con)
+```
+
+## Share a history across a team
+
+Each person can put the same option in their project or user `.Rprofile`.
+Replace the example paths with locations on your network. Give contributors
+write access to the history directory and store the databases where all
+readers can access them using the recorded paths.
+
+```{r network, eval=FALSE}
+options(duckdt.history_dir = "//server/analytics/history")
+dbdt_save(orders, "//server/analytics/reports/orders-q1.duckdb",
+          description = "Q1 closed orders")
+
+# In a teammate's session with the same option
+entry <- dbdt_history()[description == "Q1 closed orders"][1L]
+dbdt_read(entry$path, table = entry$table)
+```
+
+Each completed save adds its own CSV to the history directory. Team members
+can publish different snapshots concurrently. For a single project or call,
+pass `history_dir` directly to `dbdt_save()` and `dbdt_history()`.
+
+```{r restore-options, include=FALSE}
+options(old_options)
+```

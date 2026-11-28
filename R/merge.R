@@ -157,13 +157,10 @@ duckdt_merge_stage <- function(conn, y, y_is_duckdt, cols, tmp_name, dialect) {
 }
 
 duckdt_merge_drop_tmp <- function(conn, tmp_name, dialect) {
-  qtmp <- DBI::dbQuoteIdentifier(conn, tmp_name)
-  if (dialect == "mssql") {
-    qtmp_str <- DBI::dbQuoteString(conn, tmp_name)
-    try(duckdt_execute(conn, paste0("IF OBJECT_ID(", qtmp_str, ", 'U') IS NOT NULL DROP TABLE ", qtmp)), silent = TRUE)
-  } else {
-    try(duckdt_execute(conn, paste0("DROP TABLE IF EXISTS ", qtmp)), silent = TRUE)
-  }
+  # A DuckDB staging table is a TEMP one, so it is dropped by its own
+  # qualified name -- see duckdt_drop_table().
+  try(duckdt_drop_table(conn, tmp_name, dialect, temporary = dialect != "mssql"),
+    silent = TRUE)
 }
 
 # DuckDB has no native MERGE, so it's emulated with three statements --

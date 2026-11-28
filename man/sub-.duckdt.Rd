@@ -4,7 +4,7 @@
 \alias{[.duckdt}
 \title{Query a duckdt handle using data.table syntax}
 \usage{
-\method{[}{duckdt}(x, i, j, by, ...)
+\method{[}{duckdt}(x, i, j, by, keyby, ...)
 }
 \arguments{
 \item{x}{A \code{"duckdt"} object.}
@@ -19,7 +19,12 @@ a bare column name, or a \verb{:=} assignment.}
 \item{by}{Optional grouping: a bare column name, character vector, or
 \code{.(...)}/\code{list(...)}/\code{c(...)}.}
 
-\item{...}{Unused.}
+\item{keyby}{As \code{by}, and additionally sorts the result by the grouping
+columns, as in \code{data.table}.}
+
+\item{...}{Unused. Any argument passed here is an error rather than
+silently ignored: \code{data.table}'s \code{with}, \code{nomatch}, \code{.SDcols} and \code{env}
+are not translated.}
 }
 \value{
 A \code{data.table} (or, for \verb{:=}, the input \code{x} invisibly).
@@ -52,4 +57,5 @@ d <- as.dbdt(datasets::mtcars)
 d[cyl == 6]
 d[cyl == 6, .(mpg, hp)]
 d[, .(avg_mpg = mean(mpg), n = .N), by = cyl]
+d[, .N, keyby = cyl]
 }

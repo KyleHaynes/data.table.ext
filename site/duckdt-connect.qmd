@@ -128,7 +128,23 @@ v <- dbdt_csv("iris.csv", conn = con)
 v
 ```
 
-`path` can be several files, and Parquet paths can use wildcards, such as `dbdt_parquet("data/*.parquet")`. The view is named after the file unless you give `name`; here that would be `customers`, which is already a table in this database (DuckDB will not replace a table with a view), so the name is given explicitly.
+`path` can be several files, and either reader's paths can use wildcards, such as `dbdt_parquet("data/*.parquet")`. The view is named after the file and its folder unless you give `name`, and a name that is already taken is an error -- pass `overwrite = TRUE` if replacing it is what you meant. Here the name is given explicitly, since the default would collide with the `customers` table this database already has.
+
+The view belongs to the connection (it is a `TEMP` view), so opening a file against a saved `.duckdb` database leaves nothing behind in the file, and this works on a connection opened `read_only = TRUE`.
+
+Anything else you pass goes to DuckDB's reader, which is the way out of a bad guess about the file:
+
+```r
+# A column that looks numeric for the first 20,480 rows and then isn't:
+dbdt_csv("export.csv", types = c(id = "VARCHAR"))
+dbdt_csv("export.csv", all_varchar = TRUE)   # or keep every column as text
+dbdt_csv("export.csv", sample_size = -1)     # or read it all before deciding
+
+dbdt_csv("log.txt", delim = "|", header = FALSE)
+dbdt_csv("data/*.csv", filename = TRUE)      # which file each row came from
+```
+
+With more than one file, `union_by_name = TRUE` is the default, so columns line up by name rather than by position.
 
 ```{r}
 #| output: false
@@ -153,7 +169,7 @@ d
 
 A table outside the default schema is named with `schema =`, as in `dbdt(con, "orders", schema = "sales")` for `sales.orders`.
 
-`nrow()`, `ncol()`, `dim()` and `names()` work on a handle and run tiny queries. A handle looks its table's columns up the first time it needs them and keeps them, so if you change the columns some other way than `:=`, make a new handle. Handles made this way are **read-only by default**, which the print flags: `:=` and `dbdt_merge()` refuse to run against them until you opt in with `dbdt(con, "customers", writable = TRUE)`. The point is to stop you changing a table you only meant to look at, for example after reconnecting to a file.
+`nrow()`, `ncol()`, `dim()` and `names()` work on a handle and run tiny queries. On SQL Server, `nrow()` and `dim()` read the table's row count from catalogue metadata rather than counting, and are `NA` for a view; `d[, .N]` counts exactly (see [SQL Server](duckdt-mssql.qmd)). A handle looks its table's columns up the first time it needs them and keeps them, so if you change the columns some other way than `:=`, make a new handle. Handles made this way are **read-only by default**, which the print flags: `:=` and `dbdt_merge()` refuse to run against them until you opt in with `dbdt(con, "customers", writable = TRUE)`. The point is to stop you changing a table you only meant to look at, for example after reconnecting to a file.
 
 ### Reading a handle {#status}
 

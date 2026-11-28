@@ -5,20 +5,33 @@
 \alias{dbdt_parquet}
 \title{Open Parquet file(s) as a duckdt view}
 \usage{
-duckdt_parquet(path, conn = NULL, name = NULL, ...)
+duckdt_parquet(path, conn = NULL, name = NULL, overwrite = FALSE, ...)
 
-dbdt_parquet(path, conn = NULL, name = NULL, ...)
+dbdt_parquet(path, conn = NULL, name = NULL, overwrite = FALSE, ...)
 }
 \arguments{
-\item{path}{Path to one or more CSV files.}
+\item{path}{Path to one or more CSV files. A glob (\code{"data/*.csv"}) is
+expanded by DuckDB.}
 
 \item{conn}{A \code{DBI} connection to DuckDB; a new in-memory one is created
 if \code{NULL}.}
 
-\item{name}{View name to use inside DuckDB. Defaults to the file's base
-name.}
+\item{name}{View name to use inside DuckDB. Defaults to a name derived
+from \code{path}.}
 
-\item{...}{Currently unused.}
+\item{overwrite}{Replace an existing view of the same \code{name}. Default
+\code{FALSE}, which errors instead -- two files opened under one name would
+otherwise leave the first handle reading the second file's rows.}
+
+\item{...}{Reader options, passed to \code{read_csv_auto}/\code{read_parquet} as
+named arguments. \code{TRUE}/\code{FALSE} become \code{true}/\code{false}, a named character
+vector becomes a struct (for \code{types} and \code{columns}), and anything else
+is sent as a literal. Use these when the defaults don't fit the file:
+\code{all_varchar = TRUE} or \code{types = c(id = "VARCHAR")} for a column the
+sniffer gets wrong, \code{sample_size = -1} to make it read everything,
+\code{delim = "|"}, \code{header = FALSE}, \code{filename = TRUE} to see which file a
+row came from. \code{union_by_name} defaults to \code{TRUE} when \code{path} names more
+than one file, so columns line up by name rather than by position.}
 }
 \value{
 A \code{"duckdt"} object (a view, i.e. not writable via \verb{:=}).

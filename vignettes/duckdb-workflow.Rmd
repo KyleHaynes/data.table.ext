@@ -1,0 +1,166 @@
+---
+title: "Exploring and querying DuckDB with data.table syntax"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+vignette: >
+  %\VignetteIndexEntry{Exploring and querying DuckDB with data.table syntax}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(comment = "#>", collapse = TRUE, message = FALSE)
+```
+
+Which product sold the most units? Which was worth the most at catalogue
+prices? The package's example shop has enough data to work out both answers
+by hand. We'll use it to see which operations run in DuckDB, when results
+arrive in R, and how to keep a report for later.
+
+## Find the tables and keys
+
+```{r connect}
+library(data.table)
+library(data.table.ext)
+con <- dbdt_example(quiet = TRUE)
+dbdt_tables(con)[, .(name, type)]
+dbdt_schema(con, table = "order_lines")[, .(column, type, primary_key)]
+dbdt_relationships(con)[, .(fk_table, fk_column, pk_table, pk_column)]
+```
+
+One order can contain several products. The pair `order_id` and `line_no`
+identifies an order line, and `item_id` connects each line to its catalogue
+price. To explore your own database this way, open its file with
+`dbdt_connect("shop.duckdb", read_only = TRUE)` and pass that connection
+to the same functions.
+
+## Inspect and query a table
+
+```{r inspect}
+lines <- dbdt(con, "order_lines")
+items <- dbdt(con, "items")
+head(lines, 3)
+dbdt_profile(lines, cols = "qty")
+```
+
+`lines` is a handle to a table on the connection. The profile checks the
+range and missing values in DuckDB. To find lines with at least two units,
+put the filter in `i` and the columns to return in `j`.
+
+```{r query}
+lines[qty >= 2L, .(order_id, item_id, qty)]
+lines[, .(units = sum(qty)), keyby = item_id]
+cat(dbdt_sql(lines, j = .(units = sum(qty)), keyby = item_id))
+```
+
+The second query adds quantities across orders and sorts by product ID.
+The bracket query returns a `data.table` in R. `dbdt_sql()` shows the SQL
+for the same calculation, which is handy when checking a filter or grouping.
+
+## Join sales to catalogue prices
+
+We need the grouped sales for another database operation. Pass the grouping
+to `dbdt_temp()` to keep its result on the connection, then join it to the
+catalogue. The joined rows come back to R for the final calculation.
+
+```{r value}
+units_sold <- dbdt_temp(lines, j = .(units = sum(qty)), by = item_id)
+report <- dbdt_join(units_sold, items, by = "item_id")
+report[, catalogue_value := round(units * price, 2)]
+report[order(-units), .(label, units, price, catalogue_value)]
+```
+
+Four rubber ducks sold, worth 39.80 at the catalogue price. Two monitors
+were worth 898.00. A unit count and a value ranking tell different stories,
+and this schema records catalogue prices only. Historical revenue would
+require the actual price paid on each order line.
+
+## Bring in a supplier file and try a price change
+
+Suppose the supplier sends a revised price for the rubber duck. This example
+creates a small CSV so you can run it as written. `dbdt_csv()` exposes the
+file as a view and lets DuckDB select the two columns needed for the update.
+
+```{r supplier}
+supplier_csv <- tempfile(fileext = ".csv")
+fwrite(data.table(item_id = 1L, price = 10.50), supplier_csv)
+supplier <- dbdt_csv(supplier_csv, conn = con, name = "supplier_prices")
+patch <- supplier[, .(item_id, price)]
+```
+
+Use a temporary catalogue to try the change. `dbdt_merge()` updates matching
+keys in that table. With `insert = FALSE`, only existing items are eligible.
+`:=` on the writable handle computes a new column inside DuckDB.
+
+```{r prices}
+trial <- dbdt_temp(items)
+dbdt_merge(trial, patch, by = "item_id", insert = FALSE)
+invisible(trial[, price_with_tax := round(price * 1.10, 2)])
+trial[item_id == 1L, .(label, price, price_with_tax)]
+items[item_id == 1L, .(label, price)]
+```
+
+The trial now shows 10.50 before tax. The catalogue still shows 9.95.
+If the supplier sends an R data frame, `as.dbdt()` can register it directly.
+Use `copy = TRUE` to create a writable table. For a Parquet delivery, use
+`dbdt_parquet()` on the file. Here are both approaches with the same prices.
+
+```{r inputs}
+from_r <- as.dbdt(patch, conn = con, name = "prices_from_r")
+from_r[, .(item_id, price)]
+
+parquet_file <- tempfile(fileext = ".parquet")
+DBI::dbExecute(con, paste("COPY supplier_prices TO",
+                          DBI::dbQuoteString(con, parquet_file), "(FORMAT PARQUET)"))
+from_parquet <- dbdt_parquet(parquet_file, conn = con, name = "prices_from_parquet")
+from_parquet[, .(item_id, price)]
+```
+
+## Follow relationships to an order's customer
+
+To find who bought the monitors, follow the references from order lines to
+orders and then customers. `dbdt_dm_query()` builds the joins from the
+declared keys. An intermediate table can contribute a join without supplying
+any output columns.
+
+```{r model}
+model <- dbdt_data_model(con)
+sql <- dbdt_dm_query(
+  model, c("order_lines", "orders", "customers"),
+  columns = list(order_lines = c("order_id", "qty"), orders = character(),
+                 customers = "name"),
+  where = "item_id = 3"
+)
+cat(sql)
+DBI::dbGetQuery(con, sql)
+```
+
+Grace Hopper bought both monitors on order 101. To explore more relationships
+at the console, run `dbdt_erd(model)` to open the schema diagram and select
+columns visually. With Shiny installed, `dbdt_explorer(con)` also lets you
+preview query results on the live connection.
+
+## Save and reopen the report
+
+The report is already an R data.table, so it can go straight into a snapshot.
+This example keeps the database and its history in a temporary directory.
+For a report you want to keep, use a project or shared directory.
+
+```{r persist}
+folder <- tempfile("shop-report-")
+dir.create(folder)
+dbdt_save(report, file.path(folder, "product-sales.duckdb"),
+          description = "Units sold at catalogue prices", history_dir = folder)
+entry <- dbdt_history(folder)[1L]
+entry[, .(table, rows, columns, description)]
+dbdt_read(entry$path)[order(-catalogue_value), .(label, catalogue_value)]
+
+dbdt_drop(trial)
+dbdt_drop(units_sold)
+dbdt_disconnect(con)
+```
+
+The snapshot has its own database file and can be reopened in another session.
+For multi-table snapshots and a shared history directory, see
+`vignette("duckdb-snapshots", package = "data.table.ext")`.

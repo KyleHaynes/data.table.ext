@@ -119,9 +119,51 @@ duckdt_is_table <- function(conn, table, schema = NULL) {
   res <- duckdt_get_query(conn, paste0(
     "SELECT table_type FROM information_schema.tables WHERE table_name = ",
     DBI::dbQuoteString(conn, table),
-    if (!is.null(schema)) paste0(" AND table_schema = ", DBI::dbQuoteString(conn, schema))
+    duckdt_resolve_filter(conn, schema),
+    duckdt_resolve_order(conn, schema)
   ))
   nrow(res) > 0 && res$table_type[1] %in% c("BASE TABLE", "LOCAL TEMPORARY")
+}
+
+# The information_schema predicate that picks out the object a name actually
+# resolves to on DuckDB.
+#
+# Matching on table_name alone let any same-named table answer for it -- one
+# in another schema, in an attached database, or in this session's temporary
+# catalogue. A view whose name was also a table's elsewhere was reported as a
+# materialized table, so `:=` and dbdt_merge() were allowed through their
+# guards and then failed in the database; and dbdt() accepted a bare name
+# that lived off the search path, where no query could reach it.
+#
+# On SQL Server these callers are only a fallback -- duckdt_lookup() and
+# duckdt_describe() resolve names by OBJECT_ID(), which is exact -- and
+# SCHEMA_NAME() is the caller's default schema rather than the search order
+# an unqualified name really follows, so the name is left to match as before.
+duckdt_resolve_filter <- function(conn, schema) {
+  if (duckdt_dialect(conn) == "mssql") {
+    return(if (is.null(schema)) {
+      ""
+    } else {
+      paste0(" AND table_schema = ", DBI::dbQuoteString(conn, schema))
+    })
+  }
+  if (!is.null(schema)) {
+    return(paste0(
+      " AND table_schema = ", DBI::dbQuoteString(conn, schema),
+      " AND table_catalog = current_database()"
+    ))
+  }
+  paste0(
+    " AND ((table_catalog = 'temp' AND table_schema = 'main')",
+    " OR (table_catalog = current_database() AND table_schema = current_schema()))"
+  )
+}
+
+# DuckDB resolves a bare name in its temporary catalogue first, so when both
+# have it, the temporary one is the object a query will see.
+duckdt_resolve_order <- function(conn, schema) {
+  if (duckdt_dialect(conn) == "mssql" || !is.null(schema)) return("")
+  " ORDER BY CASE WHEN table_catalog = 'temp' THEN 0 ELSE 1 END"
 }
 
 duckdt_columns <- function(x) {
@@ -148,6 +190,33 @@ duckdt_meta <- function(x) {
   types <- duckdt_describe(x$conn, x$tbl, x$schema)
   if (is.environment(cache) && nrow(types)) cache$types <- types
   types
+}
+
+# The column names as the translators want them: the names themselves, with
+# the floating-point ones carried along as an attribute. DuckDB keeps NaN and
+# NULL apart while R's is.na() covers both, so is.na() and the comparison
+# operators need to know which columns can hold a NaN -- see float_cols() in
+# translate.R. Kept separate from duckdt_columns(), whose result is what
+# names() hands the user and so must stay a bare character vector.
+duckdt_query_columns <- function(x) {
+  cache <- x$meta
+  if (is.environment(cache) && !is.null(cache$query_cols)) return(cache$query_cols)
+  cols <- duckdt_columns(x)
+  types <- duckdt_meta(x)
+  floats <- if (nrow(types)) types$column[duckdt_is_float_type(types$type)] else character(0)
+  out <- structure(cols, float_cols = intersect(cols, floats))
+  # Derived from the types with a regex per column, so it is worth keeping:
+  # every `[` needs it, and duckdt_meta_reset() clears it with the types.
+  if (is.environment(cache) && nrow(types)) cache$query_cols <- out
+  out
+}
+
+# The floating-point types, which are the only ones that can hold a NaN.
+# SQL Server's float and real cannot represent one at all, so this only ever
+# matters on DuckDB.
+duckdt_is_float_type <- function(type) {
+  base <- tolower(trimws(sub("\\(.*$", "", sub("\\[.*$", "", type))))
+  base %in% c("double", "double precision", "float", "float4", "float8", "real")
 }
 
 duckdt_meta_reset <- function(x) {
@@ -229,22 +298,29 @@ duckdt_approx_rows <- function(x) {
   if (length(n) == 1L && !is.na(n)) as.numeric(n) else NA_real_
 }
 
+# An exact row count, which on SQL Server scans the table (or runs the
+# view's query). Only for callers that can't do without the exact number.
+duckdt_count_rows <- function(x) {
+  duckdt_get_query(x$conn, paste0("SELECT count(*) AS n FROM ", duckdt_qtbl(x)))$n
+}
+
 #' @param x A `"duckdt"` database handle.
 #' @param n Number of preview rows to print.
 #' @param count Count all rows when printing? Defaults to `FALSE` on SQL
 #'   Server to avoid scanning the table just to preview it. Uncounted, a SQL
 #'   Server table shows the row total from its partition metadata, marked
 #'   `~` (free to read, and exact unless rows are being written at that
-#'   moment); a view, which has none, shows `?`. `nrow()` and `dim()` still
-#'   count exactly.
+#'   moment); a view, which has none, shows `?`. `nrow()` and `dim()` on SQL
+#'   Server report the same metadata total (`NA` for a view) rather than
+#'   scanning, because editors call `dim()` on every object in the workspace
+#'   after each command. `d[, .N]` counts exactly.
 #' @param ... Unused.
 #' @rdname duckdt
 #' @export
 print.duckdt <- function(x, n = 6L, ..., count = duckdt_dialect(x$conn) != "mssql") {
   cols <- duckdt_columns(x)
   nr <- if (isTRUE(count)) {
-    format(duckdt_get_query(x$conn, paste0("SELECT count(*) AS n FROM ", duckdt_qtbl(x)))$n,
-      big.mark = ",")
+    format(duckdt_count_rows(x), big.mark = ",")
   } else {
     approx <- duckdt_approx_rows(x)
     if (is.na(approx)) "?" else paste0("~", format(approx, big.mark = ",", scientific = FALSE))
@@ -288,7 +364,12 @@ print.duckdt <- function(x, n = 6L, ..., count = duckdt_dialect(x$conn) != "mssq
 #' @export
 dim.duckdt <- function(x) {
   cols <- duckdt_columns(x)
-  nr <- duckdt_get_query(x$conn, paste0("SELECT count(*) AS n FROM ", duckdt_qtbl(x)))$n
+  # Editors call dim() on every object in the workspace after each command
+  # (VS Code's R session watcher does), so on SQL Server, where a count(*)
+  # of a large table takes seconds to minutes, it reads partition metadata
+  # instead -- as print() does -- and a view, which has none, is NA, as with
+  # dbplyr's lazy tables.
+  nr <- if (duckdt_dialect(x$conn) == "mssql") duckdt_approx_rows(x) else duckdt_count_rows(x)
   c(nr, length(cols))
 }
 
@@ -296,7 +377,7 @@ dim.duckdt <- function(x) {
 nrow.duckdt <- function(x) dim(x)[1]
 
 #' @exportS3Method base::ncol
-ncol.duckdt <- function(x) dim(x)[2]
+ncol.duckdt <- function(x) length(duckdt_columns(x))
 
 #' @export
 names.duckdt <- function(x) duckdt_columns(x)
