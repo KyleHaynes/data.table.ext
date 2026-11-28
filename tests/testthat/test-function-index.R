@@ -92,6 +92,15 @@ test_that("attaching prints the banner as one suppressible startup message", {
     )
     expect_length(msgs, 1L)
     expect_match(msgs, "Display, sampling & readability", fixed = TRUE)
+    topics <- c("duckdb-workflow", "duckdb-snapshots")
+    for (available in list(character(), topics[2], topics)) {
+        lines <- ext_banner_lines("0.2.0", vignette_topics = available)
+        for (topic in topics) {
+            direct <- sprintf('vignette("%s", package = "data.table.ext")', topic)
+            expect_identical(any(grepl(direct, lines, fixed = TRUE)), topic %in% available)
+        }
+        expect_identical(any(grepl("build_vignettes = TRUE", lines, fixed = TRUE)), !length(available))
+    }
 
     expect_silent(suppressPackageStartupMessages(on_attach("", "data.table.ext")))
 

@@ -116,6 +116,11 @@ ext_function_index <- function() {
     theme$show <- gsub("duckdt", "dbdt", theme$show, fixed = TRUE)
     theme
   })
+  index[[2L]]$themes <- append(index[[2L]]$themes, list(list(
+    theme = "Snapshots",
+    fns = c("dbdt_save", "dbdt_history", "dbdt_read"),
+    show = c("dbdt_save()", "dbdt_history()", "dbdt_read()")
+  )), after = 2L)
   index
 }
 
@@ -123,7 +128,7 @@ ext_function_index <- function() {
 # a tree (family -> theme -> functions), wrapped to `width`. Pure -- it only
 # builds text -- so .onAttach() decides whether and how to show it.
 ext_banner_lines <- function(version, width = 80L, unicode = TRUE,
-                             index = ext_function_index()) {
+                             index = ext_function_index(), vignette_topics = character()) {
   g <- if (unicode) {
     list(rule = intToUtf8(0x2500), tick = intToUtf8(0x2714),
          branch = intToUtf8(c(0x251c, 0x2500, 0x20)), last = intToUtf8(c(0x2514, 0x2500, 0x20)),
@@ -182,7 +187,14 @@ ext_banner_lines <- function(version, width = 80L, unicode = TRUE,
     paste0(bold("Try  "), code("DT <- data.table::as.data.table(iris)")),
     paste0("     ", code("sample_dt(DT, n = 2, group = Species)")),
     paste0("     ", code("con <- dbdt_example(); dbdt_erd(con)")),
-    paste0(bold("All  "), code("help(package = \"data.table.ext\")"))
+    paste0(bold("All  "), code("help(package = \"data.table.ext\")")),
+    if (length(vignette_topics)) c(
+      paste0(bold("Vignettes  "), code("vignette(package = \"data.table.ext\")")),
+      paste0("  ", code(sprintf('vignette("%s", package = "data.table.ext")', vignette_topics)))
+    ) else c(
+      paste0(bold("DuckDB snapshots  "), code('help("dbdt_save", package = "data.table.ext")')),
+      "  To include the vignettes, install with build_vignettes = TRUE."
+    )
   )
 }
 

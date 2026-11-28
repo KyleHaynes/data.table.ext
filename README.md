@@ -25,13 +25,13 @@ The full guide, with runnable examples of everything, is the [documentation site
 From GitHub:
 
 ```r
-devtools::install_github("KyleHaynes/data.table.ext")
+devtools::install_github("KyleHaynes/data.table.ext", build_vignettes = TRUE)
 ```
 
 Or from a local checkout:
 
 ```r
-install.packages(".", repos = NULL, type = "source")
+devtools::install(build_vignettes = TRUE)
 ```
 
 `data.table`, `cli`, `DBI` and `duckdb` are installed with it. A few features need an optional package:
@@ -96,6 +96,7 @@ Every exported function, grouped by theme as in the startup banner.
 |:---|:---|:---|
 | Connect | `dbdt_connect()`, `dbdt_disconnect()`, `dbdt_example()` | Opening and closing a database; an example one |
 | Load | `as.dbdt()`, `dbdt()`, `dbdt_csv()`, `dbdt_parquet()` | Getting data in: from R, from files, from an existing table |
+| Snapshots | `dbdt_save()`, `dbdt_history()`, `dbdt_read()` | Saving datasets in DuckDB files, finding past saves and reading a saved table |
 | Query | `d[i, j, by]`, `head()`, `tail()`, `dbdt_sample()`, `dbdt_profile()`, `dbdt_sql()` | Querying, sorting, peeking, sampling and profiling; seeing the SQL |
 | Join & write | `dbdt_join()` (`merge()`), `dbdt_merge()`, `dbdt_temp()`, `dbdt_drop()`, `:=` | Joining, patching and changing tables inside the database |
 | Explore | `dbdt_tables()`, `dbdt_schema()`, `dbdt_relationships()`, `dbdt_erd()`, `dbdt_explorer()` | Finding your way around a database |
@@ -120,6 +121,8 @@ When a call is slow, `options(duckdt.trace = TRUE)` prints every statement sent 
 
 ## Documentation
 
+- Explore the example shop with `vignette("duckdb-workflow", package = "data.table.ext")`. Query sales, join tables, try a price update, and follow foreign keys to find a customer. [DuckDB workflow](vignettes/duckdb-workflow.Rmd)
+- For saving and retrieving datasets with a team history, open `vignette("duckdb-snapshots", package = "data.table.ext")`. [DuckDB snapshots](vignettes/duckdb-snapshots.Rmd)
 - **[Documentation site](site/)**: a [Quarto](https://quarto.org/) website with runnable examples. It covers getting started and [real-world examples](site/examples.qmd) (reconnecting to a warehouse file, an unfamiliar database, cleaning a messy export). It has guides to printing and sampling, data checks, and the `dbdt` pages: [connecting and loading](site/duckdt-connect.qmd) (including [keeping a database between sessions](site/duckdt-connect.qmd#persist)), [querying](site/duckdt-query.qmd), [joining and writing](site/duckdt-join-write.qmd), [exploring a database](site/duckdt-explore.qmd) and [SQL Server](site/duckdt-mssql.qmd). It also has a [function reference](site/reference.qmd), [measured benchmarks](site/benchmarks.qmd) and a [limitations](site/limitations.qmd) page. Build it from the repository root:
 
   ```sh
@@ -135,6 +138,7 @@ When a call is slow, `options(duckdt.trace = TRUE)` prints every statement sent 
 
 | Option | Default | Effect |
 |:---|:---|:---|
+| `duckdt.history_dir` | `.duckdt-history` in the working directory | Directory used by `dbdt_save()` and `dbdt_history()`. Set it to a shared directory for a team history. |
 | `duckdt.quiet` | unset | `TRUE`, set **before** attaching the package, hides the startup banner. It also silences the one-off note that binary columns were left out of a table's results. |
 | `duckdt.trace` | unset | `TRUE` prints every SQL statement `duckdt` sends, with the time the database took over it. |
 | `duckdt.dm_scheme` | the built-in scheme | The colour scheme for data model diagrams. Set by `dbdt_dm_set_color_scheme()` and `dbdt_dm_add_colors()`. |
